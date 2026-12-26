@@ -8,10 +8,9 @@ and agent code must be trusted with every project and the hosted runtime's
 provider access. Use a dedicated machine and restrict inbound TCP 7443 to your
 devices or VPN. Do not use for mutually untrusted tenants.
 
-## Installation (requires published releases)
+## Installation
 
-Supports systemd on x86_64 Debian 12 and Ubuntu 24.04. After both Linux releases
-and the installer are published:
+Requires systemd on x86_64 Debian 12, Ubuntu 22.04 or Ubuntu 24.04.
 
 ```bash
 curl -fsSL https://roxy.gg/hosting/install.sh | sudo bash
