@@ -183,7 +183,8 @@ async fn main() -> Result<()> {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(90))
                 .build()?;
-            axum_server::bind_rustls("0.0.0.0:7443".parse()?, tls)
+            let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 7443));
+            axum_server::bind_rustls(addr, tls)
                 .serve(router(Gateway { dir, runtime }).into_make_service())
                 .await?;
         }
