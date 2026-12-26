@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: roxy-gg/roxy
-          ref: 0f5e1cd816121dcd91be826c33b0c08d51ca55bf
+          ref: f48611f04ff9a5f87488fa597753005529b75ad2
           path: runtime
           persist-credentials: false
       - uses: actions/setup-node@v4
