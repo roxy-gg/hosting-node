@@ -53,8 +53,14 @@ Setup copies selected SKILL.md files, disabled standard HTTPS MCP definitions
 and preferences. Choose your GitHub Copilot and CLIProxy subscriptions in
 Bring my setup and approve each new server sign-in in your desktop browser.
 Accounts stay on the server and can be selected independently per hosted chat.
-Review skills and project files for secrets before
-upload. Uploads create independent Git snapshots without history or remotes.
+Review skills and project files for secrets before upload. Uploads create
+independent Git snapshots without history or remotes. Batched uploads support
+512 MiB in total, 32 MiB per file and 50,000 files. A partial upload is not
+listed as a project; abandoned transfers expire after ten idle minutes.
+
+Deleting one session or clearing a project's sessions removes their history,
+including child transcripts, and stops background processes. It keeps project
+files and Git worktrees. Stop active turns and cancel pending prompts first.
 
 ## Development
 
