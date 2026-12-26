@@ -13,7 +13,7 @@ devices or VPN. Do not use for mutually untrusted tenants.
 Requires systemd on x86_64 Debian 12, Ubuntu 22.04 or Ubuntu 24.04.
 
 ```bash
-curl -fsSL https://roxy.gg/hosting/install.sh | sudo bash
+curl -fsSL https://roxy.gg/hosting/install.sh | sudo --preserve-env=SSH_CONNECTION bash
 ```
 
 Use Settings > Server Hosting in Roxy, enter a display name, reachable address
@@ -27,6 +27,20 @@ sudo -u roxy-host /usr/local/bin/roxy-host devices
 sudo -u roxy-host /usr/local/bin/roxy-host revoke DEVICE_ID
 sudo journalctl -u roxy-host -u roxy-runtime
 ```
+
+To repair an existing installation from your desktop's SSH session without
+reinstalling packages or restarting healthy services:
+
+```bash
+curl -fsSL https://roxy.gg/hosting/install.sh | sudo --preserve-env=SSH_CONNECTION bash -s -- --repair
+```
+
+Both modes enable the services at boot, verify local TLS on TCP 7443 and
+issue a fresh pairing code. If UFW is active, a persistent allow rule is
+added for the SSH client's IPv4 only. Use `--allow-ip DESKTOP_IPV4` after
+`--repair` when using a bastion, web console or another network. UFW is
+never enabled automatically. Existing rules are not removed. Provider
+firewalls and NAT must separately permit the same connection.
 
 Issuing a key invalidates the previous unused code. Codes expire after 15 minutes.
 Device IDs are SHA-256 digests of random per-device credentials. Forgetting a
