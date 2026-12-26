@@ -844,6 +844,49 @@ index 59acc32f..699d5f97 100644
              ? 100000
              : 20000,
            () => req.destroy(Error('timeout'))
+diff --git a/src/main/index.ts b/src/main/index.ts
+index d4335866..ecab6252 100644
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -204,7 +204,13 @@ app.whenReady().then(() => {
+   getDb()
+   protocol.handle('roxy-media', serveWorkspaceMedia)
+   if (hosted) {
+-    process.on('SIGTERM', () => app.quit())
++    // The headless service has no windows to close. Finish teardown directly
++    // rather than re-entering Electron's cancellable desktop quit sequence.
++    process.once('SIGTERM', async () => {
++      shutdownCheatTools()
++      await Promise.allSettled([shutdownEngineeringTools(), stopServices()])
++      app.exit(0)
++    })
+     void import('./hosting/runtime')
+       .then(async ({ startHostedRuntime }) => {
+         await startHostedRuntime()
+@@ -266,6 +272,10 @@ app.on('will-quit', (event) => {
+       .finally(() => app.quit())
+     return
+   }
++  void stopServices()
++})
++
++function stopServices(): Promise<void> {
+   shutdownVoice()
+   stopAutomation()
+   stopAllTurns()
+@@ -273,9 +283,10 @@ app.on('will-quit', (event) => {
+   killAllBackground()
+   closeAllBrowsers()
+   shutdownAllLsp()
+-  void shutdownAllMcp()
++  const closing = shutdownAllMcp()
+   shutdownRemote()
+   // The Codex sidecar holds the user's subscription tokens - never leave it
+   // running (and listening on loopback) after the app that owns it is gone.
+   shutdownCliProxy()
+-})
++  return closing
++}
 diff --git a/src/main/services/cliproxy.ts b/src/main/services/cliproxy.ts
 index 2029902f..21449b38 100644
 --- a/src/main/services/cliproxy.ts
