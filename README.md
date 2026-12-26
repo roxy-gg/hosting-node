@@ -49,18 +49,50 @@ not accepted work. Preserve `/var/lib/roxy`, `/var/lib/roxy-host` and
 `/etc/roxy-host/vault` together in protected backups. Reinstalling restarts both
 services, which can interrupt running turns. A desktop disconnect does not.
 
-The pairing form can append SKILL.md files, disabled standard HTTPS MCP
+## Setup and accounts
+
+Use a Desktop build with three-step hosted setup and a node running 0.5.0 or
+newer. To upgrade once the installer points to the new release, let active
+turns finish and rerun the normal installer. `--repair` does not upgrade the
+runtime. Keep the existing data directories and vault; paired devices do not
+need to pair again. Older desktops can still use server-initiated sign-in.
+
+**Setup** can append SKILL.md files, disabled standard HTTPS MCP
 definitions, preferences, and provider profiles to an existing node. Different
 URLs with the same MCP name get a suffix. Repeating the import keeps the
 existing settings. Profiles are labels and preferred models, not credentials.
-Only authorized accounts are available for inference. Importing settings never
-starts provider sign-in. The picker loads each linked account's model catalog
-independently, refreshes stale catalogs on wake, and offers manual refresh.
+Importing settings never starts provider sign-in.
+
+**Inference** starts a new login on Desktop for the selected server. Desktop
+completes browser approval and token exchange, then sends the new grant over
+the paired TLS connection. The runtime stores Copilot credentials in its vault
+and CLIProxy subscriptions in the sidecar's private auth directory. Reconnect
+the same account to preserve existing chat selections. The picker loads each
+linked account's model catalog independently, refreshes stale catalogs on wake,
+and offers manual refresh.
 Accounts stay on the server and can be selected independently per hosted chat.
+
+**Git** is separate from Copilot. Connect GitHub.com, GitLab.com or an Azure
+DevOps organization before uploading private repositories. Use a public OAuth
+device client configured on Desktop or provide a dedicated, scoped personal
+access token. No OAuth client secret or desktop Git keychain is needed on the
+node. The runtime encrypts Git grants with the installation vault and refreshes
+them on demand when a refresh token is available. Personal access tokens need
+manual replacement. Reconnect the same identity, or disconnect before switching.
+Disconnect removes the node's copy, not the grant at the provider.
+
+All projects and paired devices share this Git access. The runtime's HTTPS Git
+helper uses `/run/roxy/git.sock` (mode 0600); it is not a gateway endpoint.
+Do not expose either Unix socket over the network. Forgetting a device does
+not disconnect server accounts.
+
+## Projects
+
 Review skills and project files for secrets before upload. Git roots retain
 their branch and sanitized source metadata. The node attempts a shallow fetch
-of the exact source commit for GitHub, GitLab and Bitbucket Cloud. If unavailable,
-or if tracked files were excluded, the project stays an independent snapshot.
+of the exact source commit for GitHub, GitLab, Azure DevOps and Bitbucket Cloud.
+If unavailable, or if tracked files were excluded, the project stays an
+independent snapshot.
 Batched uploads support
 512 MiB in total, 32 MiB per file and 50,000 files. A partial upload is not
 listed as a project; abandoned transfers expire after ten idle minutes.
@@ -70,7 +102,7 @@ credential. It applies the cumulative committed diff since import (up to 12 MiB)
 to the local origin default-branch tracking ref in a temporary index. Review
 the destination and changes before approving. Old snapshots need a local GitHub
 checkout selected once. If CLI creation fails after push, a compare link is
-provided. Unattended server pushes require separately provisioned Git access.
+provided. Server-side HTTPS pushes require Git access with write permissions.
 
 Deleting one session or clearing a project's sessions removes their history,
 including child transcripts, and stops background processes. It keeps project
@@ -91,7 +123,10 @@ output, diffs, screenshots and nested tool progress; only pair trusted clients.
 
 Run `cargo test --locked` and `cargo build --release --locked` on Linux with
 stable Rust. Tag `v*` to package the gateway, hosted runtime and SHA-256 sidecars.
-The release workflow applies `runtime.patch` to a pinned Roxy revision until
-hosted mode lands upstream. The installer and manual two-device smoke
+The release workflow applies `runtime.patch` to the pinned Roxy revision and
+checks the packaged Linux runtime with `test-runtime.sh` on a disposable runner.
+When updating the pin, drop hunks already merged upstream. After publishing,
+update the version and both asset digests in `web/public/hosting/install.sh`
+in roxy-gg/roxy.gg. The installer and manual two-device smoke
 workflow are in roxy-gg/roxy.gg. Checksums verify asset integrity, not independent
 publisher signatures. Do not advertise the command until the smoke run passes.
