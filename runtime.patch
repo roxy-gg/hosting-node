@@ -1,3 +1,153 @@
+diff --git a/src/main/hosting/accounts.ts b/src/main/hosting/accounts.ts
+new file mode 100644
+index 00000000..e40df8a7
+--- /dev/null
++++ b/src/main/hosting/accounts.ts
+@@ -0,0 +1,144 @@
++import { randomUUID } from 'node:crypto'
++import { z } from 'zod'
++import {
++  matchesAccount,
++  type Subscription,
++  type Attempt,
++  type ServerAccount
++} from '../../shared/hosting'
++import { pickDefaultModel } from '../../shared/models'
++import * as repo from '../db/repo'
++import * as copilot from '../services/copilot'
++import * as proxy from '../services/cliproxy'
++import { listModels, invalidateCopilotModels } from '../services/models'
++import { invalidateCopilotToken } from '../services/llm'
++import { sessionBusy } from '../services/turn-state'
++import { isVisibleQueueItem } from '../../shared/queue'
++
++export const callback = z.object({
++  op: z.literal('callback'),
++  id: z.string().uuid(),
++  state: z.string().min(1).max(512),
++  code: z.string().min(1).max(8192)
++})
++type Pending = { attempt: Attempt; state?: string; cancel?: () => void }
++const pending = new Map<string, Pending>()
++
++export function accounts(): ServerAccount[] {
++  const settings = repo.getSettings()
++  return repo
++    .listConnectedProviders()
++    .filter((p) => p.enabled && p.hasCredential)
++    .map(({ id, seedId, name, identity, defaultModel }) => ({
++      id,
++      seedId,
++      name,
++      identity,
++      model:
++        (id === settings.activeProviderId ? settings.activeModel : null) ??
++        defaultModel ??
++        repo.listRecentModels(id)[0]?.model
++    }))
++}
++
++export async function useAccount(id: string, session?: string): Promise<void> {
++  const p = accounts().find((p) => p.id === id)
++  if (!p) throw Error('provider')
++  const model = p.model ?? pickDefaultModel(await listModels(id))
++  if (!model) throw Error('provider')
++  if (session) {
++    if (sessionBusy(session) || repo.listQueue(session).some(isVisibleQueueItem))
++      throw Error('busy')
++    repo.setChatConfig(session, { providerId: id, model })
++  } else repo.setActiveProvider(id, model)
++}
++
++export function authorization(id: string): Attempt {
++  return pending.get(id)?.attempt ?? { id, status: 'failed' }
++}
++
++export function cancelAuthorization(id: string): void {
++  const entry = pending.get(id)
++  if (entry?.attempt.status !== 'waiting') return
++  pending.delete(id)
++  entry.cancel?.()
++}
++
++export async function complete(input: z.infer<typeof callback>): Promise<void> {
++  const login = pending.get(input.id)
++  if (!login || login.attempt.status !== 'waiting' || login.state !== input.state)
++    throw Error('provider')
++  login.state = undefined
++  await proxy.completeHostedLogin(input.state, input.code)
++}
++
++export async function authorize(profile: Subscription) {
++  const { seedId, identity } = profile
++  const attempt: Attempt = { id: randomUUID(), status: 'waiting' }
++  const entry: Pending = { attempt }
++  const before = accounts()
++  let url: string
++  let finish: () => Promise<string>
++  if (seedId === 'github-copilot') {
++    const flow = await copilot.startDeviceFlow()
++    url = flow.verificationUri
++    attempt.userCode = flow.userCode
++    finish = async () => {
++      const token = await copilot.pollForToken(flow.deviceCode, flow.interval)
++      const login = await copilot.accountIdentity(token.accessToken)
++      if (!pending.has(attempt.id)) throw Error('cancelled')
++      if (identity && login.split(':')[0] !== identity.split(':')[0]) throw Error('provider')
++      const existing = accounts().find((p) => matchesAccount({ ...profile, identity: login }, p))
++      const saved = repo.storeCopilotCredential(token, existing?.id, login)
++      invalidateCopilotModels(saved.id)
++      invalidateCopilotToken(undefined, saved.id)
++      return saved.id
++    }
++  } else {
++    const login = await proxy.startLogin(seedId, true)
++    entry.cancel = () => proxy.finishLogin(login.state)
++    url = login.url
++    attempt.userCode = (await proxy.status()).deviceCodes?.[seedId]
++    if (new URL(url).searchParams.has('redirect_uri')) {
++      if (new URL(url).searchParams.get('state') !== login.state) {
++        proxy.finishLogin(login.state)
++        throw Error('provider')
++      }
++      entry.state = login.state
++    }
++    finish = async () => {
++      const result = await proxy.pollLogin(login.state)
++      if (!pending.has(attempt.id) || !result.ok || !result.accountFile) throw Error('provider')
++      const approved = result.accounts.find((a) => a.file === result.accountFile)
++      if (!approved || (identity && approved.email?.toLowerCase() !== identity.toLowerCase()))
++        throw Error('provider')
++      const account = await proxy.bindHostedAccount(seedId, approved)
++      return account.id
++    }
++  }
++  // Provider approvals outlive individual HTTPS requests. Only the short-lived
++  // user code and an opaque handle are needed by the renderer.
++  pending.set(attempt.id, entry)
++  setTimeout(() => pending.delete(attempt.id), 16 * 60_000).unref()
++  void finish()
++    .then(async (id) => {
++      const models = await listModels(id)
++      if (!pending.has(attempt.id)) return
++      const model = models.find((m) => m.id === profile.model)?.id ?? pickDefaultModel(models)
++      if (!model) throw Error('provider')
++      if (!before.some((p) => p.id === id)) repo.renameProvider(id, profile.name)
++      repo.recordRecentModel(id, model)
++      if (!repo.getSettings().activeProviderId) repo.setActiveProvider(id, model)
++      attempt.accountId = id
++      attempt.status = 'connected'
++    })
++    .catch(() => {
++      attempt.status = 'failed'
++    })
++    .finally(() => {
++      entry.state = undefined
++      entry.cancel = undefined
++      delete attempt.userCode
++    })
++  return { attempt, url }
++}
 diff --git a/src/main/hosting/files.ts b/src/main/hosting/files.ts
 new file mode 100644
 index 00000000..645f032e
@@ -116,10 +266,10 @@ index 00000000..645f032e
 +}
 diff --git a/src/main/hosting/runtime.ts b/src/main/hosting/runtime.ts
 new file mode 100644
-index 00000000..a8ef0e78
+index 00000000..8d7170c5
 --- /dev/null
 +++ b/src/main/hosting/runtime.ts
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,256 @@
 +import { createServer } from 'node:http'
 +import { promises as fs } from 'node:fs'
 +import { homedir } from 'node:os'
@@ -146,6 +296,15 @@ index 00000000..a8ef0e78
 +import { connectVerifiedProvider } from '../services/provider-connect'
 +import { refreshSkills } from '../services/skills'
 +import { upload, installProject } from './files'
++import {
++  accounts,
++  authorize,
++  authorization,
++  cancelAuthorization,
++  callback,
++  complete,
++  useAccount
++} from './accounts'
 +
 +const setupInput = z.object({
 +  op: z.literal('setup'),
@@ -174,7 +333,7 @@ index 00000000..a8ef0e78
 +    })
 +    .optional()
 +})
-+const inputSchema = z.union([action, setupInput, upload])
++const inputSchema = z.union([action, setupInput, upload, callback])
 +const root = () => join(homedir(), 'projects')
 +
 +async function configure(input: z.infer<typeof setupInput>): Promise<HostReply> {
@@ -224,6 +383,20 @@ index 00000000..a8ef0e78
 +export async function handleHostedRequest(value: unknown): Promise<HostReply> {
 +  const input = inputSchema.parse(value)
 +  if (input.op === 'setup') return configure(input)
++  if (input.op === 'authorize') return authorize(input.profile)
++  if (input.op === 'authorization') return { attempt: authorization(input.id) }
++  if (input.op === 'cancelAuthorization') {
++    cancelAuthorization(input.id)
++    return {}
++  }
++  if (input.op === 'callback') {
++    await complete(input)
++    return {}
++  }
++  if (input.op === 'useProvider' && !input.session) {
++    await useAccount(input.id)
++    return {}
++  }
 +  const chats = repo
 +    .listChats()
 +    .filter(
@@ -240,6 +413,8 @@ index 00000000..a8ef0e78
 +        !!getDb().prepare('SELECT 1 FROM hosting_state WHERE id=?').get('configured') ||
 +        !!chats.length,
 +      model: settings.activeModel,
++      accounts: accounts(),
++      providerId: settings.activeProviderId,
 +      sessions: chats.map((c) => ({
 +        id: c.id,
 +        project: basename(c.workspacePath!),
@@ -264,8 +439,13 @@ index 00000000..a8ef0e78
 +    }
 +  }
 +  const id = input.session
++  if (!id) throw Error('missing')
 +  const chat = chats.find((c) => c.id === id)
 +  if (!chat) throw Error('missing')
++  if (input.op === 'useProvider') {
++    await useAccount(input.id, chat.id)
++    return {}
++  }
 +  if (input.op === 'stop') {
 +    stopTurn(id)
 +    cancelSubagentRunsFor(id)
@@ -289,6 +469,8 @@ index 00000000..a8ef0e78
 +  const live = automationSnapshot().find((s) => s.sessionId === id)
 +  return {
 +    session: id,
++    accounts: accounts(),
++    providerId: chat.providerId ?? settings.activeProviderId,
 +    model: chat.model ?? settings.activeModel,
 +    busy: sessionBusy(id),
 +    paused: queuePaused(id),
@@ -386,6 +568,122 @@ index 90784e14..d4335866 100644
      app.quit()
    }
  })
+diff --git a/src/main/services/cliproxy.ts b/src/main/services/cliproxy.ts
+index c87193fc..2029902f 100644
+--- a/src/main/services/cliproxy.ts
++++ b/src/main/services/cliproxy.ts
+@@ -999,6 +999,29 @@ export function reconcileConnections(): Promise<ConnectedProvider[]> {
+   return withConnections(reconcileConnectionsUnlocked)
+ }
+ 
++/** A hosted approval must not import unrelated accounts from the sidecar. */
++export function bindHostedAccount(
++  seedId: string,
++  approved: CliProxyAccount
++): Promise<ConnectedProvider> {
++  return withConnections(async () => {
++    const url = await ensureRunning()
++    const account = (await readAccounts(true)).find(
++      (a) =>
++        a.file === approved.file &&
++        a.type === specFor(seedId).upstream &&
++        a.email === approved.email
++    )
++    if (!account || account.disabled) throw Error('provider')
++    const prefix = await setAccountPrefix(account.file)
++    return repo.storeCliProxyProvider(seedId, url, await localApiKey(), {
++      file: account.file,
++      email: account.email,
++      prefix
++    })
++  })
++}
++
+ /** Never fall back from a missing/unhealthy binding to another account. */
+ export function prepareConnection(connectionId: string): Promise<ConnectedProvider> {
+   return withConnections(async () => {
+@@ -1354,7 +1377,7 @@ function stableAuthJson(value: unknown): string {
+   return JSON.stringify(value)
+ }
+ 
+-function finishLogin(loginState: string): void {
++export function finishLogin(loginState: string): void {
+   const attempt = loginAttempts.get(loginState)
+   if (!attempt) return
+   clearTimeout(attempt.timer)
+@@ -1366,7 +1389,10 @@ function finishLogin(loginState: string): void {
+ }
+ 
+ /** Reserve the upstream until pollLogin completes (not merely until URL return). */
+-export async function startLogin(providerId = CODEX_PROVIDER_ID): Promise<CliProxyLoginStart> {
++export async function startLogin(
++  providerId = CODEX_PROVIDER_ID,
++  hosted = false
++): Promise<CliProxyLoginStart> {
+   specFor(providerId)
+   if (activeLogins.has(providerId))
+     throw new Error('A sign-in for this subscription is already in progress.')
+@@ -1374,7 +1400,7 @@ export async function startLogin(providerId = CODEX_PROVIDER_ID): Promise<CliPro
+   try {
+     await ensureRunning()
+     const before = await authSnapshot(providerId)
+-    const login = await startLoginUnlocked(providerId)
++    const login = await startLoginUnlocked(providerId, hosted)
+     const timer = setTimeout(() => finishLogin(login.state), LOGIN_TIMEOUT_MS)
+     timer.unref?.()
+     loginAttempts.set(login.state, {
+@@ -1452,11 +1478,12 @@ export async function loginConnection(
+  * in, which is the worst possible moment to discover it.
+  */
+ async function startLoginUnlocked(
+-  providerId: string = CODEX_PROVIDER_ID
++  providerId: string = CODEX_PROVIDER_ID,
++  hosted = false
+ ): Promise<CliProxyLoginStart> {
+   const spec = specFor(providerId)
+   await ensureRunning()
+-  if (spec.callbackPort !== null && !(await isPortFree(spec.callbackPort))) {
++  if (!hosted && spec.callbackPort !== null && !(await isPortFree(spec.callbackPort))) {
+     throw new Error(
+       `Port ${spec.callbackPort} is already in use, and the ${spec.accountLabel} sign-in redirect ` +
+         `requires it. Close any running ${spec.accountLabel} CLI or proxy and try again.`
+@@ -1478,7 +1505,7 @@ async function startLoginUnlocked(
+     state?: string
+     error?: string
+     user_code?: string
+-  }>(`${spec.authUrlPath}?is_webui=true`)
++  }>(`${spec.authUrlPath}?is_webui=${!hosted}`)
+   if (!body.url || !body.state) throw new Error(body.error || 'Sign-in could not be started.')
+   if (body.user_code) {
+     update({ deviceCodes: { ...state.deviceCodes, [providerId]: body.user_code } })
+@@ -1487,7 +1514,11 @@ async function startLoginUnlocked(
+   // Confirm the listener is actually up before sending anyone to the browser.
+   // The endpoint returning 200 is not evidence that the port got bound, and this
+   // is the last moment we can fail cheaply.
+-  if (spec.callbackPort !== null && !(await waitForCallbackListener(spec.callbackPort))) {
++  if (
++    !hosted &&
++    spec.callbackPort !== null &&
++    !(await waitForCallbackListener(spec.callbackPort))
++  ) {
+     throw new Error(
+       'The sign-in listener could not start. Something may be blocking port ' +
+         `${spec.callbackPort} on this machine.`
+@@ -1496,6 +1527,14 @@ async function startLoginUnlocked(
+   return { url: body.url, state: body.state }
+ }
+ 
++// Hosted sign-ins use CLIProxy's published OAuth callback API rather than
++// opening a second listener on the Linux node. State belongs to this process.
++export async function completeHostedLogin(state: string, code: string): Promise<void> {
++  const attempt = loginAttempts.get(state)
++  if (!attempt || Date.now() >= attempt.deadline) throw Error('Expired sign-in')
++  await management('/oauth-callback', { method: 'POST', body: JSON.stringify({ state, code }) })
++}
++
+ /**
+  * Wait for the sidecar to bind the OAuth callback port.
+  *
 diff --git a/src/main/services/secure.ts b/src/main/services/secure.ts
 index 5965c86c..9a6be948 100644
 --- a/src/main/services/secure.ts
@@ -436,11 +734,41 @@ index 5965c86c..9a6be948 100644
    }
 diff --git a/src/shared/hosting.ts b/src/shared/hosting.ts
 new file mode 100644
-index 00000000..c2b29597
+index 00000000..6f71a731
 --- /dev/null
 +++ b/src/shared/hosting.ts
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,114 @@
 +import { z } from 'zod'
++import { CLIPROXY_PROVIDER_IDS } from './cliproxy'
++
++export const subscriptionIds = ['github-copilot', ...CLIPROXY_PROVIDER_IDS]
++export const subscription = z.object({
++  seedId: z.string().refine((id) => subscriptionIds.includes(id)),
++  name: z.string().trim().min(1).max(100),
++  identity: z.string().max(320).optional(),
++  model: z.string().max(256).optional()
++})
++export type Subscription = z.infer<typeof subscription>
++export const serverAccount = z.object({
++  id: z.string(),
++  seedId: z.string(),
++  name: z.string(),
++  identity: z.string().optional(),
++  model: z.string().optional()
++})
++export type ServerAccount = z.infer<typeof serverAccount>
++export function matchesAccount(a: Subscription, b: ServerAccount): boolean {
++  if (a.seedId !== b.seedId || !a.identity || !b.identity) return false
++  if (a.seedId === 'github-copilot') return a.identity.split(':')[0] === b.identity.split(':')[0]
++  return a.identity.toLowerCase() === b.identity.toLowerCase()
++}
++export const attempt = z.object({
++  id: z.string().uuid(),
++  status: z.enum(['waiting', 'connected', 'failed']),
++  userCode: z.string().max(128).optional(),
++  accountId: z.string().optional()
++})
++export type Attempt = z.infer<typeof attempt>
 +
 +export const serverSchema = z.object({ id: z.string(), name: z.string(), address: z.string() })
 +export type Host = z.infer<typeof serverSchema>
@@ -453,13 +781,20 @@ index 00000000..c2b29597
 +export const setup = z.object({
 +  skills: z.boolean(),
 +  mcp: z.boolean(),
-+  preferences: z.boolean(),
-+  account: provider.optional()
++  preferences: z.boolean()
 +})
 +export type Setup = z.infer<typeof setup>
 +const session = z.object({ session: z.string().uuid() })
 +export const action = z.discriminatedUnion('op', [
 +  z.object({ op: z.literal('list') }),
++  z.object({ op: z.literal('authorize'), profile: subscription }),
++  z.object({ op: z.literal('authorization'), id: z.string().uuid() }),
++  z.object({ op: z.literal('cancelAuthorization'), id: z.string().uuid() }),
++  z.object({
++    op: z.literal('useProvider'),
++    id: z.string().min(1),
++    session: z.string().uuid().optional()
++  }),
 +  z.object({ op: z.literal('create'), project: projectName }),
 +  session.extend({ op: z.literal('read') }),
 +  session.extend({ op: z.literal('stop') }),
@@ -476,6 +811,9 @@ index 00000000..c2b29597
 +])
 +export type HostAction = z.infer<typeof clientAction>
 +export const replySchema = z.object({
++  accounts: serverAccount.array().optional(),
++  providerId: z.string().nullable().optional(),
++  attempt: attempt.optional(),
 +  sessions: z
 +    .array(
 +      z.object({
@@ -508,6 +846,7 @@ index 00000000..c2b29597
 +})
 +export type HostReply = z.infer<typeof replySchema>
 +export interface HostingApi {
++  subscriptions(): Promise<ServerAccount[]>
 +  list(): Promise<Host[]>
 +  pair(name: string, address: string, key: string): Promise<Host>
 +  forget(id: string): Promise<void>

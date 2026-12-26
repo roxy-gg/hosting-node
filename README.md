@@ -50,8 +50,10 @@ not accepted work. Preserve `/var/lib/roxy`, `/var/lib/roxy-host` and
 services, which can interrupt running turns. A desktop disconnect does not.
 
 Setup copies selected SKILL.md files, disabled standard HTTPS MCP definitions
-and preferences, never a desktop credential store. Authorize a dedicated API
-key and model on the server. Review skills and project files for secrets before
+and preferences. Choose your GitHub Copilot and CLIProxy subscriptions in
+Bring my setup and approve each new server sign-in in your desktop browser.
+Accounts stay on the server and can be selected independently per hosted chat.
+Review skills and project files for secrets before
 upload. Uploads create independent Git snapshots without history or remotes.
 
 ## Development
