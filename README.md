@@ -49,18 +49,43 @@ not accepted work. Preserve `/var/lib/roxy`, `/var/lib/roxy-host` and
 `/etc/roxy-host/vault` together in protected backups. Reinstalling restarts both
 services, which can interrupt running turns. A desktop disconnect does not.
 
-Setup copies selected SKILL.md files, disabled standard HTTPS MCP definitions
-and preferences. Choose your GitHub Copilot and CLIProxy subscriptions in
-Bring my setup and approve each new server sign-in in your desktop browser.
+The pairing form can append SKILL.md files, disabled standard HTTPS MCP
+definitions, preferences, and provider profiles to an existing node. Different
+URLs with the same MCP name get a suffix. Repeating the import keeps the
+existing settings. Profiles are labels and preferred models, not credentials.
+Only authorized accounts are available for inference. Importing settings never
+starts provider sign-in. The picker loads each linked account's model catalog
+independently, refreshes stale catalogs on wake, and offers manual refresh.
 Accounts stay on the server and can be selected independently per hosted chat.
-Review skills and project files for secrets before upload. Uploads create
-independent Git snapshots without history or remotes. Batched uploads support
+Review skills and project files for secrets before upload. Git roots retain
+their branch and sanitized source metadata. The node attempts a shallow fetch
+of the exact source commit for GitHub, GitLab and Bitbucket Cloud. If unavailable,
+or if tracked files were excluded, the project stays an independent snapshot.
+Batched uploads support
 512 MiB in total, 32 MiB per file and 50,000 files. A partial upload is not
 listed as a project; abandoned transfers expire after ten idle minutes.
+
+**Publish PR** uses Git and GitHub CLI on the initiating desktop, not a forwarded
+credential. It applies the cumulative committed diff since import (up to 12 MiB)
+to the local origin default-branch tracking ref in a temporary index. Review
+the destination and changes before approving. Old snapshots need a local GitHub
+checkout selected once. If CLI creation fails after push, a compare link is
+provided. Unattended server pushes require separately provisioned Git access.
 
 Deleting one session or clearing a project's sessions removes their history,
 including child transcripts, and stops background processes. It keeps project
 files and Git worktrees. Stop active turns and cancel pending prompts first.
+
+**Delete project** is separate. It permanently deletes the session history and
+moves the checkout and verified Git worktrees into a private recovery directory
+under `/var/lib/roxy/.roxy-trash/<id>/` on the node. `paths.json` records their
+original locations. Nothing is automatically purged. To recover files, stop
+the runtime and move `project` and, if present, `worktrees` back to their recorded
+locations only if they are still vacant. Never overwrite a new checkout.
+
+Hosted clients can inspect changes and edit text files in the selected checkout.
+Saves require the revision that was read. Rich transcripts include bounded tool
+output, diffs, screenshots and nested tool progress; only pair trusted clients.
 
 ## Development
 
