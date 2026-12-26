@@ -1,0 +1,515 @@
+diff --git a/src/main/hosting/files.ts b/src/main/hosting/files.ts
+new file mode 100644
+index 00000000..645f032e
+--- /dev/null
++++ b/src/main/hosting/files.ts
+@@ -0,0 +1,110 @@
++import { promises as fs } from 'node:fs'
++import { basename, join, dirname } from 'node:path'
++import { execFile } from 'node:child_process'
++import { promisify } from 'node:util'
++import { z } from 'zod'
++import { projectName } from '../../shared/hosting'
++
++const git = promisify(execFile)
++const excluded =
++  /^(?:\.git|\.svn|\.hg|node_modules|target|dist|build|\.next|__pycache__|\.venv|\.env.*|\.npmrc|\.netrc|\.ssh|\.aws|\.gnupg|\.pypirc|\.docker|\.git-credentials|\.mcp\.json|mcp\.json|credentials.*|secrets?.*|id_rsa.*|id_ed25519.*|.*\.(?:pem|p12|pfx|key|sqlite|db))$/i
++export function allowed(path: string): boolean {
++  return (
++    path.length <= 1024 &&
++    !/[\\:\x00-\x1f]/.test(path) &&
++    path.split('/').every((part) => part && part !== '.' && part !== '..' && !excluded.test(part))
++  )
++}
++export const upload = z.object({
++  op: z.literal('upload'),
++  project: projectName,
++  files: z
++    .array(
++      z.object({
++        path: z.string().refine(allowed),
++        data: z
++          .string()
++          .max(16 * 1024 * 1024)
++          .base64(),
++        executable: z.boolean()
++      })
++    )
++    .min(1)
++    .max(12000)
++})
++
++export async function snapshot(root: string): Promise<z.infer<typeof upload>> {
++  const project = projectName.parse(basename(root))
++  const files: z.infer<typeof upload>['files'] = []
++  let bytes = 0
++  let selected: Set<string> | undefined
++  if (await fs.lstat(join(root, '.git')).catch(() => null)) {
++    const { stdout } = await git(
++      'git',
++      ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
++      { cwd: root, maxBuffer: 8 * 1024 * 1024 }
++    )
++    selected = new Set(stdout.split('\0'))
++  }
++  async function walk(rel: string): Promise<void> {
++    for (const entry of await fs.readdir(join(root, rel), { withFileTypes: true })) {
++      const path = rel ? `${rel}/${entry.name}` : entry.name
++      if (!allowed(path) || entry.isSymbolicLink()) continue
++      if (entry.isDirectory()) {
++        await walk(path)
++        continue
++      }
++      if (!entry.isFile() || (selected && !selected.has(path))) continue
++      const file = join(root, path)
++      const stat = await fs.lstat(file)
++      bytes += stat.size
++      if (
++        !stat.isFile() ||
++        stat.size > 12 * 1024 * 1024 ||
++        bytes > 48 * 1024 * 1024 ||
++        files.length >= 12000
++      )
++        throw Error('Project exceeds snapshot limits')
++      files.push({
++        path,
++        data: await fs.readFile(file, 'base64'),
++        executable: !!(stat.mode & 0o111)
++      })
++    }
++  }
++  await walk('')
++  return upload.parse({ op: 'upload', project, files })
++}
++
++// Publish only a complete snapshot. mkdir reserves the name without overwriting any folder.
++export async function installProject(root: string, input: z.infer<typeof upload>): Promise<string> {
++  const dest = join(root, input.project)
++  await fs.mkdir(dest, { mode: 0o700 })
++  try {
++    for (const file of input.files) {
++      const path = join(dest, file.path)
++      await fs.mkdir(dirname(path), { recursive: true })
++      await fs.writeFile(path, file.data, {
++        encoding: 'base64',
++        flag: 'wx',
++        mode: file.executable ? 0o700 : 0o600
++      })
++    }
++    const run = (...args: string[]) => git('git', args, { cwd: dest, timeout: 30000 })
++    await run('init', '--initial-branch=main')
++    await run('add', '--force', '--', '.')
++    await run(
++      '-c',
++      'user.name=Roxy',
++      '-c',
++      'user.email=roxy@localhost',
++      'commit',
++      '-m',
++      'Imported project snapshot'
++    )
++    return dest
++  } catch (error) {
++    await fs.rm(dest, { recursive: true, force: true })
++    throw error
++  }
++}
+diff --git a/src/main/hosting/runtime.ts b/src/main/hosting/runtime.ts
+new file mode 100644
+index 00000000..a8ef0e78
+--- /dev/null
++++ b/src/main/hosting/runtime.ts
+@@ -0,0 +1,224 @@
++import { createServer } from 'node:http'
++import { promises as fs } from 'node:fs'
++import { homedir } from 'node:os'
++import { join, dirname, basename } from 'node:path'
++import { gunzip } from 'node:zlib'
++import { promisify } from 'node:util'
++import { z } from 'zod'
++import { action, projectName, provider, type HostReply } from '../../shared/hosting'
++import { isValidSkillName } from '../../shared/skills'
++import { uniqueSlug } from '../../shared/slugs'
++import { partsToContent } from '../../shared/parts'
++import { isVisibleQueueItem } from '../../shared/queue'
++import { getDb } from '../db/database'
++import * as repo from '../db/repo'
++import {
++  enqueuePrompt,
++  automationSnapshot,
++  notifyAutomation,
++  deliveryQueue
++} from '../services/automation'
++import { sessionBusy, stopTurn, queuePaused } from '../services/turn-state'
++import { cancelSubagentRunsFor } from '../services/subagent-stream'
++import { cancelToolCallsFor } from '../services/tool-runs'
++import { connectVerifiedProvider } from '../services/provider-connect'
++import { refreshSkills } from '../services/skills'
++import { upload, installProject } from './files'
++
++const setupInput = z.object({
++  op: z.literal('setup'),
++  account: provider.optional(),
++  skills: z
++    .array(z.object({ name: z.string().refine(isValidSkillName), data: z.string().base64() }))
++    .max(1000),
++  servers: z
++    .array(
++      z.object({
++        id: z.string().min(1).max(120),
++        url: z
++          .string()
++          .url()
++          .regex(/^https:\/\/[\w.-]+(?::\d+)?\/(?:mcp|sse)?$/)
++      })
++    )
++    .max(500),
++  preferences: z
++    .object({
++      reasoningEffort: z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']),
++      contextLimit: z.number().int().positive().nullable(),
++      autoWorkstream: z.boolean(),
++      branchPrefix: z.string().max(120),
++      activeAgentId: z.enum(['plan', 'build']).nullable()
++    })
++    .optional()
++})
++const inputSchema = z.union([action, setupInput, upload])
++const root = () => join(homedir(), 'projects')
++
++async function configure(input: z.infer<typeof setupInput>): Promise<HostReply> {
++  if (input.account) {
++    const { id, key, model } = input.account
++    const result = await connectVerifiedProvider({ id, apiKey: key, defaultModel: model })
++    if (!result.ok) throw Error('provider')
++    repo.setActiveProvider(result.provider.id, model)
++  }
++  const db = getDb()
++  let skipped = 0
++  if (input.preferences) {
++    const p = input.preferences
++    if (
++      db.prepare('INSERT OR IGNORE INTO hosting_state(id) VALUES (?)').run('preferences').changes
++    ) {
++      repo.setContextLimit(p.contextLimit)
++      repo.setReasoningEffort(p.reasoningEffort)
++      repo.setAutoWorkstream(p.autoWorkstream)
++      repo.setBranchPrefix(p.branchPrefix)
++      if (p.activeAgentId) repo.setActiveAgent(p.activeAgentId)
++    } else skipped++
++  }
++  for (const { id, url } of input.servers) {
++    if (repo.listMcpServers().some((s) => s.id === id)) {
++      skipped++
++      continue
++    }
++    repo.upsertMcpServer({ id, config: { type: 'remote', url }, enabled: false })
++  }
++  for (const skill of input.skills) {
++    const folder = join(homedir(), '.roxy', 'skills', skill.name)
++    await fs.mkdir(dirname(folder), { recursive: true })
++    try {
++      await fs.mkdir(folder)
++      await fs.writeFile(join(folder, 'SKILL.md'), skill.data, { flag: 'wx', encoding: 'base64' })
++    } catch (e) {
++      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
++      skipped++
++    }
++  }
++  if (input.skills.length) refreshSkills()
++  db.prepare('INSERT OR IGNORE INTO hosting_state(id) VALUES (?)').run('configured')
++  return { skipped }
++}
++
++export async function handleHostedRequest(value: unknown): Promise<HostReply> {
++  const input = inputSchema.parse(value)
++  if (input.op === 'setup') return configure(input)
++  const chats = repo
++    .listChats()
++    .filter(
++      (c) =>
++        c.kind === 'main' &&
++        c.workspacePath &&
++        dirname(c.workspacePath) === root() &&
++        projectName.safeParse(basename(c.workspacePath)).success
++    )
++  const settings = repo.getSettings()
++  if (input.op === 'list')
++    return {
++      configured:
++        !!getDb().prepare('SELECT 1 FROM hosting_state WHERE id=?').get('configured') ||
++        !!chats.length,
++      model: settings.activeModel,
++      sessions: chats.map((c) => ({
++        id: c.id,
++        project: basename(c.workspacePath!),
++        title: c.title,
++        busy: sessionBusy(c.id)
++      }))
++    }
++  if (input.op === 'upload' || input.op === 'create') {
++    const workspacePath =
++      input.op === 'upload' ? await installProject(root(), input) : join(root(), input.project)
++    const existing = chats.filter((c) => c.workspacePath === workspacePath)
++    if (input.op === 'create' && !existing.length) throw Error('missing')
++    if ((await fs.realpath(workspacePath)) !== workspacePath) throw Error('missing')
++    const worktree =
++      input.op === 'create' && settings.autoWorkstream ? { mode: 'new' as const } : undefined
++    return {
++      session: repo.createChat({
++        workspacePath,
++        title: uniqueSlug(existing.map((c) => c.title)),
++        worktree
++      }).id
++    }
++  }
++  const id = input.session
++  const chat = chats.find((c) => c.id === id)
++  if (!chat) throw Error('missing')
++  if (input.op === 'stop') {
++    stopTurn(id)
++    cancelSubagentRunsFor(id)
++    cancelToolCallsFor(id)
++    notifyAutomation(id)
++    return {}
++  }
++  if (input.op === 'send') {
++    if (!settings.activeProviderId) throw Error('provider')
++    if ((await fs.realpath(chat.workspacePath!)) !== chat.workspacePath) throw Error('missing')
++    const db = getDb()
++    db.transaction(() => {
++      if (
++        db.prepare('INSERT OR IGNORE INTO hosting_state(id) VALUES (?)').run(input.requestId)
++          .changes
++      )
++        enqueuePrompt(id, input.text)
++    })()
++    return {}
++  }
++  const live = automationSnapshot().find((s) => s.sessionId === id)
++  return {
++    session: id,
++    model: chat.model ?? settings.activeModel,
++    busy: sessionBusy(id),
++    paused: queuePaused(id),
++    messages: getDb()
++      .prepare(
++        `SELECT m.id, m.role, substr(m.content,1,32000) AS content,
++        (SELECT substr(q.error,1,500) FROM queue q WHERE q.chat_id=m.chat_id AND q.message_id=m.id AND q.state='failed' LIMIT 1) AS failure
++        FROM messages m WHERE m.chat_id=? ORDER BY m.created_at DESC, m.rowid DESC LIMIT 100`
++      )
++      .all(id)
++      .reverse() as HostReply['messages'],
++    live: live ? partsToContent(live.parts).slice(-32000) : '',
++    queue: deliveryQueue(id)
++      .filter(isVisibleQueueItem)
++      .map((q) => q.content.slice(0, 500))
++  }
++}
++
++export async function startHostedRuntime(): Promise<void> {
++  const socket = '/run/roxy/runtime.sock'
++  await fs.mkdir(root(), { recursive: true })
++  getDb().exec('CREATE TABLE IF NOT EXISTS hosting_state(id TEXT PRIMARY KEY)')
++  await fs.rm(socket, { force: true })
++  const server = createServer(async (req, res) => {
++    try {
++      if (req.method !== 'POST' || req.url !== '/v1/call') throw Error('missing')
++      const buffers: Buffer[] = []
++      let size = 0
++      for await (const chunk of req) {
++        size += chunk.length
++        if (size > 64 * 1024 * 1024) throw Error('size')
++        buffers.push(chunk)
++      }
++      const body = Buffer.concat(buffers)
++      const bytes =
++        req.headers['content-encoding'] === 'gzip'
++          ? await promisify(gunzip)(body, { maxOutputLength: 72 * 1024 * 1024 })
++          : body
++      const result = await handleHostedRequest(JSON.parse(bytes.toString()))
++      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result))
++    } catch (error) {
++      const status =
++        (error as NodeJS.ErrnoException).code === 'EEXIST'
++          ? 409
++          : error instanceof Error && error.message === 'provider'
++            ? 422
++            : 400
++      res.writeHead(status).end('{}')
++    }
++  })
++  await new Promise<void>((resolve, reject) =>
++    server.once('error', reject).listen(socket, () => resolve())
++  )
++  await fs.chmod(socket, 0o660)
++}
+diff --git a/src/main/index.ts b/src/main/index.ts
+index 90784e14..d4335866 100644
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -58,6 +58,8 @@ protocol.registerSchemesAsPrivileged([
+   }
+ ])
+ 
++const hosted = process.platform === 'linux' && process.argv.includes('--hosted')
++if (hosted && !app.requestSingleInstanceLock()) app.exit(1)
+ let primaryWindow: BrowserWindow | null = null
+ 
+ function createWindow(): BrowserWindow {
+@@ -201,6 +203,19 @@ app.whenReady().then(() => {
+   // Open the database (runs migrations) and wire up IPC before the first window.
+   getDb()
+   protocol.handle('roxy-media', serveWorkspaceMedia)
++  if (hosted) {
++    process.on('SIGTERM', () => app.quit())
++    void import('./hosting/runtime')
++      .then(async ({ startHostedRuntime }) => {
++        await startHostedRuntime()
++        startAutomation()
++      })
++      .catch((error) => {
++        console.error('Hosting startup failed', error)
++        app.exit(1)
++      })
++    return
++  }
+   registerIpc()
+   // Anonymous usage tracking (opt-out in Settings). Deliberately after the DB
+   // and IPC are up so nothing here can delay the first window, and it owns its
+@@ -228,7 +243,7 @@ app.whenReady().then(() => {
+ })
+ 
+ app.on('window-all-closed', () => {
+-  if (process.platform !== 'darwin') {
++  if (!hosted && process.platform !== 'darwin') {
+     app.quit()
+   }
+ })
+diff --git a/src/main/services/secure.ts b/src/main/services/secure.ts
+index 5965c86c..9a6be948 100644
+--- a/src/main/services/secure.ts
++++ b/src/main/services/secure.ts
+@@ -1,4 +1,13 @@
+ import { safeStorage } from 'electron'
++import { readFileSync } from 'node:fs'
++import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
++
++// Headless Linux services have no desktop keyring. systemd supplies a per-installation key.
++function hostedKey(): Buffer | null {
++  if (process.platform !== 'linux' || !process.argv.includes('--hosted')) return null
++  if (!process.env.CREDENTIALS_DIRECTORY) throw Error('Missing service credentials')
++  return readFileSync(`${process.env.CREDENTIALS_DIRECTORY}/vault`)
++}
+ 
+ export interface SecurePayload {
+   data: string
+@@ -10,6 +19,16 @@ export interface SecurePayload {
+  * available, falling back to base64 (obfuscation only) on platforms without it.
+  */
+ export function encryptSecret(plain: string): SecurePayload {
++  const key = hostedKey()
++  if (key) {
++    const iv = randomBytes(12)
++    const cipher = createCipheriv('aes-256-gcm', key, iv)
++    const body = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
++    return {
++      encrypted: true,
++      data: Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64')
++    }
++  }
+   if (safeStorage.isEncryptionAvailable()) {
+     return { data: safeStorage.encryptString(plain).toString('base64'), encrypted: true }
+   }
+@@ -18,6 +37,12 @@ export function encryptSecret(plain: string): SecurePayload {
+ 
+ export function decryptSecret(payload: SecurePayload): string {
+   const buf = Buffer.from(payload.data, 'base64')
++  const key = hostedKey()
++  if (key) {
++    const cipher = createDecipheriv('aes-256-gcm', key, buf.subarray(0, 12))
++    cipher.setAuthTag(buf.subarray(12, 28))
++    return Buffer.concat([cipher.update(buf.subarray(28)), cipher.final()]).toString('utf8')
++  }
+   if (payload.encrypted) {
+     return safeStorage.decryptString(buf)
+   }
+diff --git a/src/shared/hosting.ts b/src/shared/hosting.ts
+new file mode 100644
+index 00000000..c2b29597
+--- /dev/null
++++ b/src/shared/hosting.ts
+@@ -0,0 +1,73 @@
++import { z } from 'zod'
++
++export const serverSchema = z.object({ id: z.string(), name: z.string(), address: z.string() })
++export type Host = z.infer<typeof serverSchema>
++export const projectName = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_. -]{0,119}$/)
++export const provider = z.object({
++  id: z.enum(['openai', 'anthropic', 'openrouter']),
++  key: z.string().trim().min(1).max(4096),
++  model: z.string().trim().min(1).max(180)
++})
++export const setup = z.object({
++  skills: z.boolean(),
++  mcp: z.boolean(),
++  preferences: z.boolean(),
++  account: provider.optional()
++})
++export type Setup = z.infer<typeof setup>
++const session = z.object({ session: z.string().uuid() })
++export const action = z.discriminatedUnion('op', [
++  z.object({ op: z.literal('list') }),
++  z.object({ op: z.literal('create'), project: projectName }),
++  session.extend({ op: z.literal('read') }),
++  session.extend({ op: z.literal('stop') }),
++  session.extend({
++    op: z.literal('send'),
++    text: z.string().trim().min(1).max(100000),
++    requestId: z.string().uuid()
++  })
++])
++export const clientAction = z.union([
++  action,
++  z.object({ op: z.literal('setup'), choices: setup }),
++  z.object({ op: z.literal('upload') })
++])
++export type HostAction = z.infer<typeof clientAction>
++export const replySchema = z.object({
++  sessions: z
++    .array(
++      z.object({
++        id: z.string().uuid(),
++        project: projectName,
++        title: z.string(),
++        busy: z.boolean()
++      })
++    )
++    .optional(),
++  configured: z.boolean().optional(),
++  model: z.string().nullable().optional(),
++  session: z.string().uuid().optional(),
++  busy: z.boolean().optional(),
++  paused: z.boolean().optional(),
++  live: z.string().optional(),
++  messages: z
++    .array(
++      z.object({
++        id: z.string(),
++        role: z.string(),
++        content: z.string(),
++        failure: z.string().nullish()
++      })
++    )
++    .optional(),
++  queue: z.array(z.string()).optional(),
++  skipped: z.number().optional(),
++  canceled: z.boolean().optional()
++})
++export type HostReply = z.infer<typeof replySchema>
++export interface HostingApi {
++  list(): Promise<Host[]>
++  pair(name: string, address: string, key: string): Promise<Host>
++  forget(id: string): Promise<void>
++  call(id: string, action: HostAction): Promise<HostReply>
++}

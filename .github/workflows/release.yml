@@ -1,0 +1,74 @@
+name: Linux gateway
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: |
+          cp target/release/roxy-host roxy-host-linux-x64
+          sha256sum roxy-host-linux-x64 > roxy-host-linux-x64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: roxy-host-linux-x64*
+  runtime:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: roxy-gg/roxy
+          ref: 45aab1026cd812a08e1b74bfe343c6150097fd15
+          path: runtime
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: runtime/package-lock.json
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.11'
+      - name: Package the matching hosted runtime without publishing a desktop update
+        working-directory: runtime
+        env:
+          npm_config_python: ${{ steps.python.outputs.python-path }}
+        run: |
+          git apply ../runtime.patch
+          sudo apt-get update -qq
+          sudo apt-get install -y libx11-dev libxtst-dev libxrandr-dev libxt-dev
+          npm ci --ignore-scripts --no-audit
+          npm run build
+          npx --no-install electron-builder --linux --x64 --dir --publish never
+          test -x dist/linux-unpacked/roxy
+          test -f dist/linux-unpacked/chrome-sandbox
+          cp LICENSE dist/linux-unpacked/LICENSE.roxy
+          asset=roxy-runtime-linux-x64.tar.gz
+          tar -C dist/linux-unpacked -czf "$asset" .
+          sha256sum "$asset" > "$asset.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-linux-x64
+          path: runtime/roxy-runtime-linux-x64.tar.gz*
+          compression-level: 0
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, runtime]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes roxy-host-linux-x64* roxy-runtime-linux-x64.tar.gz*
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
