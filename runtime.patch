@@ -1,854 +1,657 @@
-diff --git a/src/main/hosting/accounts.ts b/src/main/hosting/accounts.ts
-new file mode 100644
-index 00000000..e40df8a7
---- /dev/null
-+++ b/src/main/hosting/accounts.ts
-@@ -0,0 +1,144 @@
-+import { randomUUID } from 'node:crypto'
-+import { z } from 'zod'
-+import {
-+  matchesAccount,
-+  type Subscription,
-+  type Attempt,
-+  type ServerAccount
-+} from '../../shared/hosting'
-+import { pickDefaultModel } from '../../shared/models'
-+import * as repo from '../db/repo'
-+import * as copilot from '../services/copilot'
-+import * as proxy from '../services/cliproxy'
-+import { listModels, invalidateCopilotModels } from '../services/models'
-+import { invalidateCopilotToken } from '../services/llm'
-+import { sessionBusy } from '../services/turn-state'
-+import { isVisibleQueueItem } from '../../shared/queue'
-+
-+export const callback = z.object({
-+  op: z.literal('callback'),
-+  id: z.string().uuid(),
-+  state: z.string().min(1).max(512),
-+  code: z.string().min(1).max(8192)
-+})
-+type Pending = { attempt: Attempt; state?: string; cancel?: () => void }
-+const pending = new Map<string, Pending>()
-+
-+export function accounts(): ServerAccount[] {
-+  const settings = repo.getSettings()
-+  return repo
-+    .listConnectedProviders()
-+    .filter((p) => p.enabled && p.hasCredential)
-+    .map(({ id, seedId, name, identity, defaultModel }) => ({
-+      id,
-+      seedId,
-+      name,
-+      identity,
-+      model:
-+        (id === settings.activeProviderId ? settings.activeModel : null) ??
-+        defaultModel ??
-+        repo.listRecentModels(id)[0]?.model
-+    }))
-+}
-+
-+export async function useAccount(id: string, session?: string): Promise<void> {
-+  const p = accounts().find((p) => p.id === id)
-+  if (!p) throw Error('provider')
-+  const model = p.model ?? pickDefaultModel(await listModels(id))
-+  if (!model) throw Error('provider')
-+  if (session) {
-+    if (sessionBusy(session) || repo.listQueue(session).some(isVisibleQueueItem))
-+      throw Error('busy')
-+    repo.setChatConfig(session, { providerId: id, model })
-+  } else repo.setActiveProvider(id, model)
-+}
-+
-+export function authorization(id: string): Attempt {
-+  return pending.get(id)?.attempt ?? { id, status: 'failed' }
-+}
-+
-+export function cancelAuthorization(id: string): void {
-+  const entry = pending.get(id)
-+  if (entry?.attempt.status !== 'waiting') return
-+  pending.delete(id)
-+  entry.cancel?.()
-+}
-+
-+export async function complete(input: z.infer<typeof callback>): Promise<void> {
-+  const login = pending.get(input.id)
-+  if (!login || login.attempt.status !== 'waiting' || login.state !== input.state)
-+    throw Error('provider')
-+  login.state = undefined
-+  await proxy.completeHostedLogin(input.state, input.code)
-+}
-+
-+export async function authorize(profile: Subscription) {
-+  const { seedId, identity } = profile
-+  const attempt: Attempt = { id: randomUUID(), status: 'waiting' }
-+  const entry: Pending = { attempt }
-+  const before = accounts()
-+  let url: string
-+  let finish: () => Promise<string>
-+  if (seedId === 'github-copilot') {
-+    const flow = await copilot.startDeviceFlow()
-+    url = flow.verificationUri
-+    attempt.userCode = flow.userCode
-+    finish = async () => {
-+      const token = await copilot.pollForToken(flow.deviceCode, flow.interval)
-+      const login = await copilot.accountIdentity(token.accessToken)
-+      if (!pending.has(attempt.id)) throw Error('cancelled')
-+      if (identity && login.split(':')[0] !== identity.split(':')[0]) throw Error('provider')
-+      const existing = accounts().find((p) => matchesAccount({ ...profile, identity: login }, p))
-+      const saved = repo.storeCopilotCredential(token, existing?.id, login)
-+      invalidateCopilotModels(saved.id)
-+      invalidateCopilotToken(undefined, saved.id)
-+      return saved.id
-+    }
-+  } else {
-+    const login = await proxy.startLogin(seedId, true)
-+    entry.cancel = () => proxy.finishLogin(login.state)
-+    url = login.url
-+    attempt.userCode = (await proxy.status()).deviceCodes?.[seedId]
-+    if (new URL(url).searchParams.has('redirect_uri')) {
-+      if (new URL(url).searchParams.get('state') !== login.state) {
-+        proxy.finishLogin(login.state)
-+        throw Error('provider')
-+      }
-+      entry.state = login.state
-+    }
-+    finish = async () => {
-+      const result = await proxy.pollLogin(login.state)
-+      if (!pending.has(attempt.id) || !result.ok || !result.accountFile) throw Error('provider')
-+      const approved = result.accounts.find((a) => a.file === result.accountFile)
-+      if (!approved || (identity && approved.email?.toLowerCase() !== identity.toLowerCase()))
-+        throw Error('provider')
-+      const account = await proxy.bindHostedAccount(seedId, approved)
-+      return account.id
-+    }
-+  }
-+  // Provider approvals outlive individual HTTPS requests. Only the short-lived
-+  // user code and an opaque handle are needed by the renderer.
-+  pending.set(attempt.id, entry)
-+  setTimeout(() => pending.delete(attempt.id), 16 * 60_000).unref()
-+  void finish()
-+    .then(async (id) => {
-+      const models = await listModels(id)
-+      if (!pending.has(attempt.id)) return
-+      const model = models.find((m) => m.id === profile.model)?.id ?? pickDefaultModel(models)
-+      if (!model) throw Error('provider')
-+      if (!before.some((p) => p.id === id)) repo.renameProvider(id, profile.name)
-+      repo.recordRecentModel(id, model)
-+      if (!repo.getSettings().activeProviderId) repo.setActiveProvider(id, model)
-+      attempt.accountId = id
-+      attempt.status = 'connected'
-+    })
-+    .catch(() => {
-+      attempt.status = 'failed'
-+    })
-+    .finally(() => {
-+      entry.state = undefined
-+      entry.cancel = undefined
-+      delete attempt.userCode
-+    })
-+  return { attempt, url }
-+}
 diff --git a/src/main/hosting/files.ts b/src/main/hosting/files.ts
-new file mode 100644
-index 00000000..645f032e
---- /dev/null
+index 645f032e..fa8e5b06 100644
+--- a/src/main/hosting/files.ts
 +++ b/src/main/hosting/files.ts
-@@ -0,0 +1,110 @@
-+import { promises as fs } from 'node:fs'
-+import { basename, join, dirname } from 'node:path'
-+import { execFile } from 'node:child_process'
-+import { promisify } from 'node:util'
-+import { z } from 'zod'
-+import { projectName } from '../../shared/hosting'
-+
-+const git = promisify(execFile)
-+const excluded =
-+  /^(?:\.git|\.svn|\.hg|node_modules|target|dist|build|\.next|__pycache__|\.venv|\.env.*|\.npmrc|\.netrc|\.ssh|\.aws|\.gnupg|\.pypirc|\.docker|\.git-credentials|\.mcp\.json|mcp\.json|credentials.*|secrets?.*|id_rsa.*|id_ed25519.*|.*\.(?:pem|p12|pfx|key|sqlite|db))$/i
-+export function allowed(path: string): boolean {
-+  return (
-+    path.length <= 1024 &&
-+    !/[\\:\x00-\x1f]/.test(path) &&
-+    path.split('/').every((part) => part && part !== '.' && part !== '..' && !excluded.test(part))
-+  )
-+}
-+export const upload = z.object({
-+  op: z.literal('upload'),
-+  project: projectName,
-+  files: z
-+    .array(
-+      z.object({
-+        path: z.string().refine(allowed),
-+        data: z
-+          .string()
-+          .max(16 * 1024 * 1024)
-+          .base64(),
-+        executable: z.boolean()
-+      })
-+    )
-+    .min(1)
-+    .max(12000)
+@@ -1,9 +1,10 @@
+ import { promises as fs } from 'node:fs'
+-import { basename, join, dirname } from 'node:path'
++import { basename, join, dirname, relative } from 'node:path'
+ import { execFile } from 'node:child_process'
+ import { promisify } from 'node:util'
+ import { z } from 'zod'
+-import { projectName } from '../../shared/hosting'
++import { projectName, type uploadIssue } from '../../shared/hosting'
++import { randomUUID } from 'node:crypto'
+ 
+ const git = promisify(execFile)
+ const excluded =
+@@ -15,82 +16,216 @@ export function allowed(path: string): boolean {
+     path.split('/').every((part) => part && part !== '.' && part !== '..' && !excluded.test(part))
+   )
+ }
++const MiB = 1024 * 1024
++const maxBytes = 512 * MiB
++const maxFiles = 50000
++const fileSchema = z.object({
++  path: z.string().refine(allowed),
++  data: z
++    .string()
++    .max(Math.ceil((32 * MiB) / 3) * 4)
++    .base64(),
++  executable: z.boolean()
 +})
-+
-+export async function snapshot(root: string): Promise<z.infer<typeof upload>> {
-+  const project = projectName.parse(basename(root))
-+  const files: z.infer<typeof upload>['files'] = []
-+  let bytes = 0
-+  let selected: Set<string> | undefined
-+  if (await fs.lstat(join(root, '.git')).catch(() => null)) {
-+    const { stdout } = await git(
-+      'git',
-+      ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
-+      { cwd: root, maxBuffer: 8 * 1024 * 1024 }
-+    )
-+    selected = new Set(stdout.split('\0'))
++type FileEntry = z.infer<typeof fileSchema>
+ export const upload = z.object({
+   op: z.literal('upload'),
+   project: projectName,
+-  files: z
+-    .array(
+-      z.object({
+-        path: z.string().refine(allowed),
+-        data: z
+-          .string()
+-          .max(16 * 1024 * 1024)
+-          .base64(),
+-        executable: z.boolean()
+-      })
+-    )
+-    .min(1)
+-    .max(12000)
++  files: fileSchema.array().max(12000)
+ })
++const ticket = z.object({ ticket: z.string().uuid() })
++export const transfer = z.discriminatedUnion('op', [
++  z.object({ op: z.literal('beginUpload'), project: projectName }),
++  ticket.extend({ op: z.literal('uploadBatch'), files: fileSchema.array().min(1).max(2000) }),
++  ticket.extend({ op: z.literal('finishUpload') }),
++  ticket.extend({ op: z.literal('abortUpload') })
++])
+ 
+-export async function snapshot(root: string): Promise<z.infer<typeof upload>> {
+-  const project = projectName.parse(basename(root))
+-  const files: z.infer<typeof upload>['files'] = []
+-  let bytes = 0
+-  let selected: Set<string> | undefined
+-  if (await fs.lstat(join(root, '.git')).catch(() => null)) {
++export class SnapshotError extends Error {
++  constructor(readonly issue: z.infer<typeof uploadIssue>) {
++    super(issue.reason)
 +  }
-+  async function walk(rel: string): Promise<void> {
-+    for (const entry of await fs.readdir(join(root, rel), { withFileTypes: true })) {
-+      const path = rel ? `${rel}/${entry.name}` : entry.name
-+      if (!allowed(path) || entry.isSymbolicLink()) continue
-+      if (entry.isDirectory()) {
-+        await walk(path)
-+        continue
-+      }
-+      if (!entry.isFile() || (selected && !selected.has(path))) continue
-+      const file = join(root, path)
-+      const stat = await fs.lstat(file)
-+      bytes += stat.size
-+      if (
-+        !stat.isFile() ||
-+        stat.size > 12 * 1024 * 1024 ||
-+        bytes > 48 * 1024 * 1024 ||
-+        files.length >= 12000
-+      )
-+        throw Error('Project exceeds snapshot limits')
-+      files.push({
-+        path,
-+        data: await fs.readFile(file, 'base64'),
-+        executable: !!(stat.mode & 0o111)
-+      })
-+    }
-+  }
-+  await walk('')
-+  return upload.parse({ op: 'upload', project, files })
 +}
 +
-+// Publish only a complete snapshot. mkdir reserves the name without overwriting any folder.
-+export async function installProject(root: string, input: z.infer<typeof upload>): Promise<string> {
-+  const dest = join(root, input.project)
-+  await fs.mkdir(dest, { mode: 0o700 })
++async function hasGit(dir: string): Promise<boolean> {
 +  try {
-+    for (const file of input.files) {
-+      const path = join(dest, file.path)
-+      await fs.mkdir(dirname(path), { recursive: true })
-+      await fs.writeFile(path, file.data, {
-+        encoding: 'base64',
-+        flag: 'wx',
-+        mode: file.executable ? 0o700 : 0o600
-+      })
-+    }
-+    const run = (...args: string[]) => git('git', args, { cwd: dest, timeout: 30000 })
-+    await run('init', '--initial-branch=main')
-+    await run('add', '--force', '--', '.')
-+    await run(
-+      '-c',
-+      'user.name=Roxy',
-+      '-c',
-+      'user.email=roxy@localhost',
-+      'commit',
-+      '-m',
-+      'Imported project snapshot'
-+    )
-+    return dest
-+  } catch (error) {
-+    await fs.rm(dest, { recursive: true, force: true })
-+    throw error
++    await fs.lstat(join(dir, '.git'))
++    return true
++  } catch (e) {
++    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false
++    throw e
 +  }
++}
++
++async function gitSelection(dir: string, rel: string): Promise<Set<string>> {
++  try {
+     const { stdout } = await git(
+       'git',
+       ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+-      { cwd: root, maxBuffer: 8 * 1024 * 1024 }
++      { cwd: dir, maxBuffer: 32 * MiB, windowsHide: true }
+     )
+-    selected = new Set(stdout.split('\0'))
++    const selected = new Set<string>()
++    for (const file of stdout.split('\0')) {
++      if (!file) continue
++      let path = rel ? `${rel}/${file}` : file
++      while (path && !selected.has(path)) {
++        selected.add(path)
++        path = path.slice(0, Math.max(0, path.lastIndexOf('/')))
++      }
++    }
++    return selected
++  } catch {
++    throw new SnapshotError({ reason: 'git', path: rel || basename(dir) })
+   }
+-  async function walk(rel: string): Promise<void> {
+-    for (const entry of await fs.readdir(join(root, rel), { withFileTypes: true })) {
++}
++
++export async function snapshot(
++  root: string,
++  project = basename(root),
++  sendBatch?: (files: FileEntry[]) => Promise<void>
++): Promise<z.infer<typeof upload>> {
++  if (!projectName.safeParse(project).success)
++    throw new SnapshotError({ reason: 'name', path: project })
++  root = await fs.realpath(root).catch(() => {
++    throw new SnapshotError({ reason: 'read', path: project })
++  })
++  let files: FileEntry[] = []
++  let bytes = 0
++  let batchBytes = 0
++  const entries: { path: string; size: number; executable: boolean }[] = []
++  // Preflight before transferring anything. A selected subdirectory may be
++  // inside a repository; a workspace may contain several independent repos.
++  async function walk(rel: string, selection?: Set<string>): Promise<void> {
++    const dir = join(root, rel)
++    let selected = selection
++    if (!rel) {
++      for (let parent = root; ; parent = dirname(parent)) {
++        if (await hasGit(parent)) {
++          selected = await gitSelection(dir, rel)
++          break
++        }
++        if (parent === dirname(parent)) break
++      }
++    } else if (await hasGit(dir)) selected = await gitSelection(dir, rel)
++    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+       const path = rel ? `${rel}/${entry.name}` : entry.name
+-      if (!allowed(path) || entry.isSymbolicLink()) continue
++      if (!allowed(path) || entry.isSymbolicLink() || (selected && !selected.has(path))) continue
+       if (entry.isDirectory()) {
+-        await walk(path)
++        await walk(path, selected)
+         continue
+       }
+-      if (!entry.isFile() || (selected && !selected.has(path))) continue
++      if (!entry.isFile()) continue
+       const file = join(root, path)
+       const stat = await fs.lstat(file)
++      if (!stat.isFile()) continue
+       bytes += stat.size
+-      if (
+-        !stat.isFile() ||
+-        stat.size > 12 * 1024 * 1024 ||
+-        bytes > 48 * 1024 * 1024 ||
+-        files.length >= 12000
+-      )
+-        throw Error('Project exceeds snapshot limits')
+-      files.push({
+-        path,
+-        data: await fs.readFile(file, 'base64'),
+-        executable: !!(stat.mode & 0o111)
+-      })
++      if (stat.size > 32 * MiB) throw new SnapshotError({ reason: 'fileSize', path })
++      if (bytes > maxBytes) throw new SnapshotError({ reason: 'totalSize', path })
++      if (entries.length >= maxFiles) throw new SnapshotError({ reason: 'fileCount', path })
++      if (!sendBatch && (stat.size > 12 * MiB || bytes > 48 * MiB || entries.length >= 12000))
++        throw new SnapshotError({ reason: 'upgrade', path })
++      entries.push({ path, size: stat.size, executable: !!(stat.mode & 0o111) })
+     }
+   }
+-  await walk('')
+-  return upload.parse({ op: 'upload', project, files })
++  try {
++    await walk('')
++  } catch (e) {
++    if (e instanceof SnapshotError) throw e
++    throw new SnapshotError({
++      reason: 'read',
++      path: basename((e as NodeJS.ErrnoException).path || root)
++    })
++  }
++  if (!entries.length && (!sendBatch || (await fs.readdir(root)).some((name) => name !== '.git')))
++    throw new SnapshotError({ reason: 'empty', path: project })
++  for (const { path, size, executable } of entries) {
++    if (sendBatch && files.length && (batchBytes + size > 12 * MiB || files.length >= 2000)) {
++      await sendBatch(files)
++      files = []
++      batchBytes = 0
++    }
++    const file = join(root, path)
++    try {
++      if (relative(file, await fs.realpath(file)) || !(await fs.lstat(file)).isFile())
++        throw Error('changed')
++      const data = await fs.readFile(file)
++      if (data.length !== size) throw Error('changed')
++      files.push({ path, executable, data: data.toString('base64') })
++      batchBytes += size
++    } catch {
++      throw new SnapshotError({ reason: 'read', path })
++    }
++  }
++  if (sendBatch && files.length) {
++    await sendBatch(files)
++    files = []
++  }
++  return { op: 'upload', project, files }
+ }
+ 
+-// Publish only a complete snapshot. mkdir reserves the name without overwriting any folder.
+-export async function installProject(root: string, input: z.infer<typeof upload>): Promise<string> {
+-  const dest = join(root, input.project)
+-  await fs.mkdir(dest, { mode: 0o700 })
+-  try {
+-    for (const file of input.files) {
+-      const path = join(dest, file.path)
+-      await fs.mkdir(dirname(path), { recursive: true })
+-      await fs.writeFile(path, file.data, {
+-        encoding: 'base64',
+-        flag: 'wx',
+-        mode: file.executable ? 0o700 : 0o600
++const transfers = new Map<
++  string,
++  {
++    project: string
++    dir: string
++    bytes: number
++    count: number
++    busy: boolean
++    timer: NodeJS.Timeout
++  }
++>()
++export async function receive(
++  root: string,
++  input: z.infer<typeof transfer>
++): Promise<{ ticket: string } | { workspacePath: string } | undefined> {
++  if (input.op === 'beginUpload') {
++    if (
++      await fs.lstat(join(root, input.project)).catch((e: NodeJS.ErrnoException) => {
++        if (e.code !== 'ENOENT') throw e
++        return null
+       })
++    )
++      throw Object.assign(Error('EEXIST'), { code: 'EEXIST' })
++    const ticket = randomUUID()
++    const dir = join(root, `.upload-${ticket}`)
++    if (transfers.size >= 4) throw Error('uploadBusy')
++    const timer = setTimeout(
++      () => void receive(root, { op: 'abortUpload', ticket }).catch(() => {}),
++      10 * 60_000
++    ).unref()
++    transfers.set(ticket, { dir, project: input.project, count: 0, bytes: 0, busy: false, timer })
++    try {
++      await fs.mkdir(dir, { mode: 0o700 })
++    } catch (e) {
++      clearTimeout(timer)
++      transfers.delete(ticket)
++      throw e
+     }
+-    const run = (...args: string[]) => git('git', args, { cwd: dest, timeout: 30000 })
++    return { ticket }
++  }
++  const batch = transfers.get(input.ticket)
++  if (!batch || batch.busy) throw Error('missing')
++  const dest = batch.dir
++  batch.busy = true
++  let keep = false
++  try {
++    if (input.op === 'abortUpload') return
++    if (input.op === 'uploadBatch') {
++      for (const file of input.files) {
++        batch.bytes += Buffer.byteLength(file.data, 'base64')
++        if (++batch.count > maxFiles || batch.bytes > maxBytes) throw Error('size')
++        const path = join(dest, file.path)
++        await fs.mkdir(dirname(path), { recursive: true })
++        await fs.writeFile(path, file.data, {
++          encoding: 'base64',
++          flag: 'wx',
++          mode: file.executable ? 0o700 : 0o600
++        })
++      }
++      keep = true
++      return
++    }
++    const run = (...args: string[]) => git('git', args, { cwd: dest, timeout: 60000 })
+     await run('init', '--initial-branch=main')
+     await run('add', '--force', '--', '.')
+     await run(
+@@ -99,12 +234,37 @@ export async function installProject(root: string, input: z.infer<typeof upload>
+       '-c',
+       'user.email=roxy@localhost',
+       'commit',
++      '--allow-empty',
+       '-m',
+       'Imported project snapshot'
+     )
+-    return dest
+-  } catch (error) {
+-    await fs.rm(dest, { recursive: true, force: true })
+-    throw error
++    const workspacePath = join(root, batch.project)
++    // Linux rename can replace an empty directory. Windows rename refuses existing targets.
++    if (process.platform !== 'win32') await fs.mkdir(workspacePath, { mode: 0o700 })
++    try {
++      await fs.rename(dest, workspacePath)
++    } catch (e) {
++      if (process.platform !== 'win32') await fs.rmdir(workspacePath).catch(() => {})
++      throw e
++    }
++    return { workspacePath }
++  } finally {
++    batch.busy = false
++    if (keep) batch.timer.refresh()
++    else {
++      clearTimeout(batch.timer)
++      transfers.delete(input.ticket)
++      await fs.rm(dest, { recursive: true, force: true })
++    }
+   }
+ }
++
++export async function installProject(root: string, input: z.infer<typeof upload>): Promise<string> {
++  const start = await receive(root, { op: 'beginUpload', project: input.project })
++  if (!start || !('ticket' in start)) throw Error('missing')
++  const { ticket } = start
++  await receive(root, { op: 'uploadBatch', ticket, files: input.files })
++  const result = await receive(root, { op: 'finishUpload', ticket })
++  if (!result || !('workspacePath' in result)) throw Error('missing')
++  return result.workspacePath
 +}
 diff --git a/src/main/hosting/runtime.ts b/src/main/hosting/runtime.ts
-new file mode 100644
-index 00000000..8d7170c5
---- /dev/null
+index 8d7170c5..1c0b4751 100644
+--- a/src/main/hosting/runtime.ts
 +++ b/src/main/hosting/runtime.ts
-@@ -0,0 +1,256 @@
-+import { createServer } from 'node:http'
-+import { promises as fs } from 'node:fs'
-+import { homedir } from 'node:os'
-+import { join, dirname, basename } from 'node:path'
-+import { gunzip } from 'node:zlib'
-+import { promisify } from 'node:util'
-+import { z } from 'zod'
-+import { action, projectName, provider, type HostReply } from '../../shared/hosting'
-+import { isValidSkillName } from '../../shared/skills'
-+import { uniqueSlug } from '../../shared/slugs'
-+import { partsToContent } from '../../shared/parts'
-+import { isVisibleQueueItem } from '../../shared/queue'
-+import { getDb } from '../db/database'
-+import * as repo from '../db/repo'
-+import {
-+  enqueuePrompt,
-+  automationSnapshot,
-+  notifyAutomation,
-+  deliveryQueue
-+} from '../services/automation'
-+import { sessionBusy, stopTurn, queuePaused } from '../services/turn-state'
-+import { cancelSubagentRunsFor } from '../services/subagent-stream'
-+import { cancelToolCallsFor } from '../services/tool-runs'
-+import { connectVerifiedProvider } from '../services/provider-connect'
-+import { refreshSkills } from '../services/skills'
-+import { upload, installProject } from './files'
-+import {
-+  accounts,
-+  authorize,
-+  authorization,
-+  cancelAuthorization,
-+  callback,
-+  complete,
-+  useAccount
-+} from './accounts'
-+
-+const setupInput = z.object({
-+  op: z.literal('setup'),
-+  account: provider.optional(),
-+  skills: z
-+    .array(z.object({ name: z.string().refine(isValidSkillName), data: z.string().base64() }))
-+    .max(1000),
-+  servers: z
-+    .array(
-+      z.object({
-+        id: z.string().min(1).max(120),
-+        url: z
-+          .string()
-+          .url()
-+          .regex(/^https:\/\/[\w.-]+(?::\d+)?\/(?:mcp|sse)?$/)
-+      })
-+    )
-+    .max(500),
-+  preferences: z
-+    .object({
-+      reasoningEffort: z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']),
-+      contextLimit: z.number().int().positive().nullable(),
-+      autoWorkstream: z.boolean(),
-+      branchPrefix: z.string().max(120),
-+      activeAgentId: z.enum(['plan', 'build']).nullable()
-+    })
-+    .optional()
-+})
-+const inputSchema = z.union([action, setupInput, upload, callback])
-+const root = () => join(homedir(), 'projects')
-+
-+async function configure(input: z.infer<typeof setupInput>): Promise<HostReply> {
-+  if (input.account) {
-+    const { id, key, model } = input.account
-+    const result = await connectVerifiedProvider({ id, apiKey: key, defaultModel: model })
-+    if (!result.ok) throw Error('provider')
-+    repo.setActiveProvider(result.provider.id, model)
-+  }
-+  const db = getDb()
-+  let skipped = 0
-+  if (input.preferences) {
-+    const p = input.preferences
-+    if (
-+      db.prepare('INSERT OR IGNORE INTO hosting_state(id) VALUES (?)').run('preferences').changes
-+    ) {
-+      repo.setContextLimit(p.contextLimit)
-+      repo.setReasoningEffort(p.reasoningEffort)
-+      repo.setAutoWorkstream(p.autoWorkstream)
-+      repo.setBranchPrefix(p.branchPrefix)
-+      if (p.activeAgentId) repo.setActiveAgent(p.activeAgentId)
-+    } else skipped++
-+  }
-+  for (const { id, url } of input.servers) {
-+    if (repo.listMcpServers().some((s) => s.id === id)) {
-+      skipped++
-+      continue
-+    }
-+    repo.upsertMcpServer({ id, config: { type: 'remote', url }, enabled: false })
-+  }
-+  for (const skill of input.skills) {
-+    const folder = join(homedir(), '.roxy', 'skills', skill.name)
-+    await fs.mkdir(dirname(folder), { recursive: true })
-+    try {
-+      await fs.mkdir(folder)
-+      await fs.writeFile(join(folder, 'SKILL.md'), skill.data, { flag: 'wx', encoding: 'base64' })
-+    } catch (e) {
-+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
-+      skipped++
-+    }
-+  }
-+  if (input.skills.length) refreshSkills()
-+  db.prepare('INSERT OR IGNORE INTO hosting_state(id) VALUES (?)').run('configured')
-+  return { skipped }
-+}
-+
-+export async function handleHostedRequest(value: unknown): Promise<HostReply> {
-+  const input = inputSchema.parse(value)
-+  if (input.op === 'setup') return configure(input)
-+  if (input.op === 'authorize') return authorize(input.profile)
-+  if (input.op === 'authorization') return { attempt: authorization(input.id) }
-+  if (input.op === 'cancelAuthorization') {
-+    cancelAuthorization(input.id)
-+    return {}
-+  }
-+  if (input.op === 'callback') {
-+    await complete(input)
-+    return {}
-+  }
-+  if (input.op === 'useProvider' && !input.session) {
-+    await useAccount(input.id)
-+    return {}
-+  }
-+  const chats = repo
-+    .listChats()
-+    .filter(
-+      (c) =>
-+        c.kind === 'main' &&
-+        c.workspacePath &&
-+        dirname(c.workspacePath) === root() &&
-+        projectName.safeParse(basename(c.workspacePath)).success
-+    )
-+  const settings = repo.getSettings()
-+  if (input.op === 'list')
+@@ -12,18 +12,22 @@ import { partsToContent } from '../../shared/parts'
+ import { isVisibleQueueItem } from '../../shared/queue'
+ import { getDb } from '../db/database'
+ import * as repo from '../db/repo'
++import { chatBot } from '../db/bots'
++import { disposeSession } from '../services/browser'
++import { killSessionBackground } from '../harness/tools'
++import { validateForwardedImages } from '../services/attachments'
+ import {
+   enqueuePrompt,
+   automationSnapshot,
+   notifyAutomation,
+   deliveryQueue
+ } from '../services/automation'
+-import { sessionBusy, stopTurn, queuePaused } from '../services/turn-state'
+-import { cancelSubagentRunsFor } from '../services/subagent-stream'
++import { sessionBusy, stopTurn, queuePaused, resumeQueue } from '../services/turn-state'
++import { cancelSubagentRunsFor, listRunningSubagents } from '../services/subagent-stream'
+ import { cancelToolCallsFor } from '../services/tool-runs'
+ import { connectVerifiedProvider } from '../services/provider-connect'
+ import { refreshSkills } from '../services/skills'
+-import { upload, installProject } from './files'
++import { upload, installProject, transfer, receive } from './files'
+ import {
+   accounts,
+   authorize,
+@@ -61,7 +65,7 @@ const setupInput = z.object({
+     })
+     .optional()
+ })
+-const inputSchema = z.union([action, setupInput, upload, callback])
++const inputSchema = z.union([action, setupInput, upload, callback, transfer])
+ const root = () => join(homedir(), 'projects')
+ 
+ async function configure(input: z.infer<typeof setupInput>): Promise<HostReply> {
+@@ -125,21 +129,38 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
+     await useAccount(input.id)
+     return {}
+   }
+-  const chats = repo
+-    .listChats()
+-    .filter(
+-      (c) =>
+-        c.kind === 'main' &&
+-        c.workspacePath &&
+-        dirname(c.workspacePath) === root() &&
+-        projectName.safeParse(basename(c.workspacePath)).success
+-    )
++  if (
++    input.op === 'beginUpload' ||
++    input.op === 'uploadBatch' ||
++    input.op === 'finishUpload' ||
++    input.op === 'abortUpload'
++  ) {
++    const result = await receive(root(), input)
++    if (!result) return {}
++    if ('ticket' in result) return result
 +    return {
-+      configured:
-+        !!getDb().prepare('SELECT 1 FROM hosting_state WHERE id=?').get('configured') ||
-+        !!chats.length,
-+      model: settings.activeModel,
-+      accounts: accounts(),
-+      providerId: settings.activeProviderId,
-+      sessions: chats.map((c) => ({
-+        id: c.id,
-+        project: basename(c.workspacePath!),
-+        title: c.title,
-+        busy: sessionBusy(c.id)
-+      }))
-+    }
-+  if (input.op === 'upload' || input.op === 'create') {
-+    const workspacePath =
-+      input.op === 'upload' ? await installProject(root(), input) : join(root(), input.project)
-+    const existing = chats.filter((c) => c.workspacePath === workspacePath)
-+    if (input.op === 'create' && !existing.length) throw Error('missing')
-+    if ((await fs.realpath(workspacePath)) !== workspacePath) throw Error('missing')
-+    const worktree =
-+      input.op === 'create' && settings.autoWorkstream ? { mode: 'new' as const } : undefined
-+    return {
-+      session: repo.createChat({
-+        workspacePath,
-+        title: uniqueSlug(existing.map((c) => c.title)),
-+        worktree
-+      }).id
++      session: repo.createChat({ workspacePath: result.workspacePath, title: uniqueSlug() }).id
 +    }
 +  }
-+  const id = input.session
-+  if (!id) throw Error('missing')
-+  const chat = chats.find((c) => c.id === id)
-+  if (!chat) throw Error('missing')
-+  if (input.op === 'useProvider') {
-+    await useAccount(input.id, chat.id)
++  const all = repo.listChats()
++  const chats = all.filter(
++    (c) =>
++      c.kind === 'main' &&
++      c.workspacePath &&
++      dirname(c.workspacePath) === root() &&
++      projectName.safeParse(basename(c.workspacePath)).success
++  )
+   const settings = repo.getSettings()
+   if (input.op === 'list')
+     return {
+       configured:
+         !!getDb().prepare('SELECT 1 FROM hosting_state WHERE id=?').get('configured') ||
+         !!chats.length,
++      projects: repo
++        .listProjectOrder()
++        .filter((path) => dirname(path) === root() && projectName.safeParse(basename(path)).success)
++        .map((path) => basename(path)),
++      supportsImages: true,
+       model: settings.activeModel,
+       accounts: accounts(),
+       providerId: settings.activeProviderId,
+@@ -154,7 +175,8 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
+     const workspacePath =
+       input.op === 'upload' ? await installProject(root(), input) : join(root(), input.project)
+     const existing = chats.filter((c) => c.workspacePath === workspacePath)
+-    if (input.op === 'create' && !existing.length) throw Error('missing')
++    if (input.op === 'create' && !repo.listProjectOrder().includes(workspacePath))
++      throw Error('missing')
+     if ((await fs.realpath(workspacePath)) !== workspacePath) throw Error('missing')
+     const worktree =
+       input.op === 'create' && settings.autoWorkstream ? { mode: 'new' as const } : undefined
+@@ -166,10 +188,46 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
+       }).id
+     }
+   }
++  if (input.op === 'deleteSessions') {
++    const workspacePath = join(root(), input.project)
++    const ids = new Set(input.ids)
++    if (chats.filter((c) => ids.has(c.id) && c.workspacePath === workspacePath).length !== ids.size)
++      throw Error('missing')
++    const affected = all.filter((c) => ids.has(c.id) || (c.parentId && ids.has(c.parentId)))
++    const db = getDb()
++    db.transaction(() => {
++      const queued = db.prepare("SELECT 1 FROM queue WHERE chat_id=? AND state!='failed' LIMIT 1")
++      if (
++        listRunningSubagents().some((run) => run.parentChatId && ids.has(run.parentChatId)) ||
++        affected.some((c) => sessionBusy(c.id) || chatBot(c.id) || queued.get(c.id))
++      )
++        throw Error('busy')
++      // Removing history must never remove an uncommitted checkout or the project's + button.
++      for (const id of ids) repo.removeChat(id)
++      repo.ensureProject(workspacePath)
++    })()
++    for (const c of affected) {
++      if (queuePaused(c.id)) resumeQueue(c.id)
++      killSessionBackground(c.id)
++      disposeSession(c.id)
++    }
 +    return {}
 +  }
-+  if (input.op === 'stop') {
-+    stopTurn(id)
-+    cancelSubagentRunsFor(id)
-+    cancelToolCallsFor(id)
+   const id = input.session
+   if (!id) throw Error('missing')
+   const chat = chats.find((c) => c.id === id)
+   if (!chat) throw Error('missing')
++  if (input.op === 'rename') {
++    repo.renameChat(id, input.title)
++    return {}
++  }
++  if (input.op === 'removeQueued') {
++    const item = repo.listQueue(id).find((q) => q.id === input.id && isVisibleQueueItem(q))
++    if (!item) throw Error('missing')
++    repo.removeQueueItem(item.id)
 +    notifyAutomation(id)
 +    return {}
 +  }
-+  if (input.op === 'send') {
-+    if (!settings.activeProviderId) throw Error('provider')
-+    if ((await fs.realpath(chat.workspacePath!)) !== chat.workspacePath) throw Error('missing')
-+    const db = getDb()
-+    db.transaction(() => {
-+      if (
-+        db.prepare('INSERT OR IGNORE INTO hosting_state(id) VALUES (?)').run(input.requestId)
-+          .changes
-+      )
-+        enqueuePrompt(id, input.text)
-+    })()
-+    return {}
-+  }
-+  const live = automationSnapshot().find((s) => s.sessionId === id)
-+  return {
-+    session: id,
-+    accounts: accounts(),
-+    providerId: chat.providerId ?? settings.activeProviderId,
-+    model: chat.model ?? settings.activeModel,
-+    busy: sessionBusy(id),
-+    paused: queuePaused(id),
-+    messages: getDb()
-+      .prepare(
-+        `SELECT m.id, m.role, substr(m.content,1,32000) AS content,
-+        (SELECT substr(q.error,1,500) FROM queue q WHERE q.chat_id=m.chat_id AND q.message_id=m.id AND q.state='failed' LIMIT 1) AS failure
-+        FROM messages m WHERE m.chat_id=? ORDER BY m.created_at DESC, m.rowid DESC LIMIT 100`
-+      )
-+      .all(id)
-+      .reverse() as HostReply['messages'],
-+    live: live ? partsToContent(live.parts).slice(-32000) : '',
-+    queue: deliveryQueue(id)
-+      .filter(isVisibleQueueItem)
-+      .map((q) => q.content.slice(0, 500))
-+  }
-+}
-+
-+export async function startHostedRuntime(): Promise<void> {
-+  const socket = '/run/roxy/runtime.sock'
-+  await fs.mkdir(root(), { recursive: true })
-+  getDb().exec('CREATE TABLE IF NOT EXISTS hosting_state(id TEXT PRIMARY KEY)')
-+  await fs.rm(socket, { force: true })
-+  const server = createServer(async (req, res) => {
-+    try {
-+      if (req.method !== 'POST' || req.url !== '/v1/call') throw Error('missing')
-+      const buffers: Buffer[] = []
-+      let size = 0
-+      for await (const chunk of req) {
-+        size += chunk.length
-+        if (size > 64 * 1024 * 1024) throw Error('size')
-+        buffers.push(chunk)
+   if (input.op === 'useProvider') {
+     await useAccount(input.id, chat.id)
+     return {}
+@@ -183,19 +241,29 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
+   }
+   if (input.op === 'send') {
+     if (!settings.activeProviderId) throw Error('provider')
+-    if ((await fs.realpath(chat.workspacePath!)) !== chat.workspacePath) throw Error('missing')
++    if (input.images?.length) {
++      try {
++        validateForwardedImages(input.images)
++      } catch {
++        throw Error('images')
 +      }
-+      const body = Buffer.concat(buffers)
-+      const bytes =
-+        req.headers['content-encoding'] === 'gzip'
-+          ? await promisify(gunzip)(body, { maxOutputLength: 72 * 1024 * 1024 })
-+          : body
-+      const result = await handleHostedRequest(JSON.parse(bytes.toString()))
-+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result))
-+    } catch (error) {
-+      const status =
-+        (error as NodeJS.ErrnoException).code === 'EEXIST'
-+          ? 409
-+          : error instanceof Error && error.message === 'provider'
-+            ? 422
-+            : 400
-+      res.writeHead(status).end('{}')
 +    }
-+  })
-+  await new Promise<void>((resolve, reject) =>
-+    server.once('error', reject).listen(socket, () => resolve())
-+  )
-+  await fs.chmod(socket, 0o660)
-+}
-diff --git a/src/main/index.ts b/src/main/index.ts
-index 90784e14..d4335866 100644
---- a/src/main/index.ts
-+++ b/src/main/index.ts
-@@ -58,6 +58,8 @@ protocol.registerSchemesAsPrivileged([
++    if ((await fs.realpath(chat.workspacePath!)) !== chat.workspacePath || !repo.getChat(id))
++      throw Error('missing')
+     const db = getDb()
+     db.transaction(() => {
+       if (
+         db.prepare('INSERT OR IGNORE INTO hosting_state(id) VALUES (?)').run(input.requestId)
+           .changes
+       )
+-        enqueuePrompt(id, input.text)
++        enqueuePrompt(id, input.text, input.images)
+     })()
+     return {}
    }
- ])
- 
-+const hosted = process.platform === 'linux' && process.argv.includes('--hosted')
-+if (hosted && !app.requestSingleInstanceLock()) app.exit(1)
- let primaryWindow: BrowserWindow | null = null
- 
- function createWindow(): BrowserWindow {
-@@ -201,6 +203,19 @@ app.whenReady().then(() => {
-   // Open the database (runs migrations) and wire up IPC before the first window.
-   getDb()
-   protocol.handle('roxy-media', serveWorkspaceMedia)
-+  if (hosted) {
-+    process.on('SIGTERM', () => app.quit())
-+    void import('./hosting/runtime')
-+      .then(async ({ startHostedRuntime }) => {
-+        await startHostedRuntime()
-+        startAutomation()
-+      })
-+      .catch((error) => {
-+        console.error('Hosting startup failed', error)
-+        app.exit(1)
-+      })
-+    return
-+  }
-   registerIpc()
-   // Anonymous usage tracking (opt-out in Settings). Deliberately after the DB
-   // and IPC are up so nothing here can delay the first window, and it owns its
-@@ -228,7 +243,7 @@ app.whenReady().then(() => {
- })
- 
- app.on('window-all-closed', () => {
--  if (process.platform !== 'darwin') {
-+  if (!hosted && process.platform !== 'darwin') {
-     app.quit()
-   }
- })
-diff --git a/src/main/services/cliproxy.ts b/src/main/services/cliproxy.ts
-index c87193fc..2029902f 100644
---- a/src/main/services/cliproxy.ts
-+++ b/src/main/services/cliproxy.ts
-@@ -999,6 +999,29 @@ export function reconcileConnections(): Promise<ConnectedProvider[]> {
-   return withConnections(reconcileConnectionsUnlocked)
- }
- 
-+/** A hosted approval must not import unrelated accounts from the sidecar. */
-+export function bindHostedAccount(
-+  seedId: string,
-+  approved: CliProxyAccount
-+): Promise<ConnectedProvider> {
-+  return withConnections(async () => {
-+    const url = await ensureRunning()
-+    const account = (await readAccounts(true)).find(
-+      (a) =>
-+        a.file === approved.file &&
-+        a.type === specFor(seedId).upstream &&
-+        a.email === approved.email
+   const live = automationSnapshot().find((s) => s.sessionId === id)
++  const queue = deliveryQueue(id).filter(isVisibleQueueItem)
+   return {
++    supportsImages: true,
+     session: id,
+     accounts: accounts(),
+     providerId: chat.providerId ?? settings.activeProviderId,
+@@ -204,16 +272,29 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
+     paused: queuePaused(id),
+     messages: getDb()
+       .prepare(
+-        `SELECT m.id, m.role, substr(m.content,1,32000) AS content,
++        `SELECT m.id, m.role, m.created_at AS createdAt, substr(m.content,1,32000) AS content,
++        CASE WHEN m.role='user' AND json_valid(m.parts) THEN
++          (SELECT json_group_array(coalesce(json_extract(value,'$.name'),'image')) FROM json_each(m.parts) WHERE json_extract(value,'$.type')='image')
++        END AS names,
+         (SELECT substr(q.error,1,500) FROM queue q WHERE q.chat_id=m.chat_id AND q.message_id=m.id AND q.state='failed' LIMIT 1) AS failure
+         FROM messages m WHERE m.chat_id=? ORDER BY m.created_at DESC, m.rowid DESC LIMIT 100`
+       )
+       .all(id)
+-      .reverse() as HostReply['messages'],
++      .reverse()
++      .map((row) => {
++        const { names, ...message } = row as {
++          names: string | null
++          id: string
++          role: string
++          content: string
++        }
++        return { ...message, attachments: names ? JSON.parse(names) : undefined }
++      }),
+     live: live ? partsToContent(live.parts).slice(-32000) : '',
+-    queue: deliveryQueue(id)
+-      .filter(isVisibleQueueItem)
+-      .map((q) => q.content.slice(0, 500))
++    queueIds: queue.map((q) => q.id),
++    queue: queue.map(
++      (q) => q.content.slice(0, 500) || q.images?.map((i) => i.name).join(', ') || ''
 +    )
-+    if (!account || account.disabled) throw Error('provider')
-+    const prefix = await setAccountPrefix(account.file)
-+    return repo.storeCliProxyProvider(seedId, url, await localApiKey(), {
-+      file: account.file,
-+      email: account.email,
-+      prefix
-+    })
-+  })
-+}
-+
- /** Never fall back from a missing/unhealthy binding to another account. */
- export function prepareConnection(connectionId: string): Promise<ConnectedProvider> {
-   return withConnections(async () => {
-@@ -1354,7 +1377,7 @@ function stableAuthJson(value: unknown): string {
-   return JSON.stringify(value)
- }
- 
--function finishLogin(loginState: string): void {
-+export function finishLogin(loginState: string): void {
-   const attempt = loginAttempts.get(loginState)
-   if (!attempt) return
-   clearTimeout(attempt.timer)
-@@ -1366,7 +1389,10 @@ function finishLogin(loginState: string): void {
- }
- 
- /** Reserve the upstream until pollLogin completes (not merely until URL return). */
--export async function startLogin(providerId = CODEX_PROVIDER_ID): Promise<CliProxyLoginStart> {
-+export async function startLogin(
-+  providerId = CODEX_PROVIDER_ID,
-+  hosted = false
-+): Promise<CliProxyLoginStart> {
-   specFor(providerId)
-   if (activeLogins.has(providerId))
-     throw new Error('A sign-in for this subscription is already in progress.')
-@@ -1374,7 +1400,7 @@ export async function startLogin(providerId = CODEX_PROVIDER_ID): Promise<CliPro
-   try {
-     await ensureRunning()
-     const before = await authSnapshot(providerId)
--    const login = await startLoginUnlocked(providerId)
-+    const login = await startLoginUnlocked(providerId, hosted)
-     const timer = setTimeout(() => finishLogin(login.state), LOGIN_TIMEOUT_MS)
-     timer.unref?.()
-     loginAttempts.set(login.state, {
-@@ -1452,11 +1478,12 @@ export async function loginConnection(
-  * in, which is the worst possible moment to discover it.
-  */
- async function startLoginUnlocked(
--  providerId: string = CODEX_PROVIDER_ID
-+  providerId: string = CODEX_PROVIDER_ID,
-+  hosted = false
- ): Promise<CliProxyLoginStart> {
-   const spec = specFor(providerId)
-   await ensureRunning()
--  if (spec.callbackPort !== null && !(await isPortFree(spec.callbackPort))) {
-+  if (!hosted && spec.callbackPort !== null && !(await isPortFree(spec.callbackPort))) {
-     throw new Error(
-       `Port ${spec.callbackPort} is already in use, and the ${spec.accountLabel} sign-in redirect ` +
-         `requires it. Close any running ${spec.accountLabel} CLI or proxy and try again.`
-@@ -1478,7 +1505,7 @@ async function startLoginUnlocked(
-     state?: string
-     error?: string
-     user_code?: string
--  }>(`${spec.authUrlPath}?is_webui=true`)
-+  }>(`${spec.authUrlPath}?is_webui=${!hosted}`)
-   if (!body.url || !body.state) throw new Error(body.error || 'Sign-in could not be started.')
-   if (body.user_code) {
-     update({ deviceCodes: { ...state.deviceCodes, [providerId]: body.user_code } })
-@@ -1487,7 +1514,11 @@ async function startLoginUnlocked(
-   // Confirm the listener is actually up before sending anyone to the browser.
-   // The endpoint returning 200 is not evidence that the port got bound, and this
-   // is the last moment we can fail cheaply.
--  if (spec.callbackPort !== null && !(await waitForCallbackListener(spec.callbackPort))) {
-+  if (
-+    !hosted &&
-+    spec.callbackPort !== null &&
-+    !(await waitForCallbackListener(spec.callbackPort))
-+  ) {
-     throw new Error(
-       'The sign-in listener could not start. Something may be blocking port ' +
-         `${spec.callbackPort} on this machine.`
-@@ -1496,6 +1527,14 @@ async function startLoginUnlocked(
-   return { url: body.url, state: body.state }
- }
- 
-+// Hosted sign-ins use CLIProxy's published OAuth callback API rather than
-+// opening a second listener on the Linux node. State belongs to this process.
-+export async function completeHostedLogin(state: string, code: string): Promise<void> {
-+  const attempt = loginAttempts.get(state)
-+  if (!attempt || Date.now() >= attempt.deadline) throw Error('Expired sign-in')
-+  await management('/oauth-callback', { method: 'POST', body: JSON.stringify({ state, code }) })
-+}
-+
- /**
-  * Wait for the sidecar to bind the OAuth callback port.
-  *
-diff --git a/src/main/services/secure.ts b/src/main/services/secure.ts
-index 5965c86c..9a6be948 100644
---- a/src/main/services/secure.ts
-+++ b/src/main/services/secure.ts
-@@ -1,4 +1,13 @@
- import { safeStorage } from 'electron'
-+import { readFileSync } from 'node:fs'
-+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
-+
-+// Headless Linux services have no desktop keyring. systemd supplies a per-installation key.
-+function hostedKey(): Buffer | null {
-+  if (process.platform !== 'linux' || !process.argv.includes('--hosted')) return null
-+  if (!process.env.CREDENTIALS_DIRECTORY) throw Error('Missing service credentials')
-+  return readFileSync(`${process.env.CREDENTIALS_DIRECTORY}/vault`)
-+}
- 
- export interface SecurePayload {
-   data: string
-@@ -10,6 +19,16 @@ export interface SecurePayload {
-  * available, falling back to base64 (obfuscation only) on platforms without it.
-  */
- export function encryptSecret(plain: string): SecurePayload {
-+  const key = hostedKey()
-+  if (key) {
-+    const iv = randomBytes(12)
-+    const cipher = createCipheriv('aes-256-gcm', key, iv)
-+    const body = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
-+    return {
-+      encrypted: true,
-+      data: Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64')
-+    }
-+  }
-   if (safeStorage.isEncryptionAvailable()) {
-     return { data: safeStorage.encryptString(plain).toString('base64'), encrypted: true }
    }
-@@ -18,6 +37,12 @@ export function encryptSecret(plain: string): SecurePayload {
+ }
  
- export function decryptSecret(payload: SecurePayload): string {
-   const buf = Buffer.from(payload.data, 'base64')
-+  const key = hostedKey()
-+  if (key) {
-+    const cipher = createDecipheriv('aes-256-gcm', key, buf.subarray(0, 12))
-+    cipher.setAuthTag(buf.subarray(12, 28))
-+    return Buffer.concat([cipher.update(buf.subarray(28)), cipher.final()]).toString('utf8')
-+  }
-   if (payload.encrypted) {
-     return safeStorage.decryptString(buf)
-   }
+@@ -240,12 +321,16 @@ export async function startHostedRuntime(): Promise<void> {
+       const result = await handleHostedRequest(JSON.parse(bytes.toString()))
+       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result))
+     } catch (error) {
+-      const status =
+-        (error as NodeJS.ErrnoException).code === 'EEXIST'
+-          ? 409
+-          : error instanceof Error && error.message === 'provider'
+-            ? 422
+-            : 400
++      const code = (error as NodeJS.ErrnoException).code
++      let status = 400
++      if (code === 'EEXIST') status = 409
++      else if (code === 'ENOSPC') status = 507
++      else if (error instanceof Error) {
++        if (error.message === 'busy') status = 423
++        if (error.message === 'uploadBusy') status = 429
++        if (error.message === 'images') status = 415
++        if (error.message === 'provider') status = 422
++      }
+       res.writeHead(status).end('{}')
+     }
+   })
 diff --git a/src/shared/hosting.ts b/src/shared/hosting.ts
-new file mode 100644
-index 00000000..6f71a731
---- /dev/null
+index 6f71a731..d7e1dbb1 100644
+--- a/src/shared/hosting.ts
 +++ b/src/shared/hosting.ts
-@@ -0,0 +1,114 @@
-+import { z } from 'zod'
-+import { CLIPROXY_PROVIDER_IDS } from './cliproxy'
-+
-+export const subscriptionIds = ['github-copilot', ...CLIPROXY_PROVIDER_IDS]
-+export const subscription = z.object({
-+  seedId: z.string().refine((id) => subscriptionIds.includes(id)),
-+  name: z.string().trim().min(1).max(100),
-+  identity: z.string().max(320).optional(),
-+  model: z.string().max(256).optional()
+@@ -1,5 +1,6 @@
+ import { z } from 'zod'
+ import { CLIPROXY_PROVIDER_IDS } from './cliproxy'
++import { MAX_FORWARDED_IMAGES, MAX_IMAGE_BYTES } from './attachments'
+ 
+ export const subscriptionIds = ['github-copilot', ...CLIPROXY_PROVIDER_IDS]
+ export const subscription = z.object({
+@@ -32,7 +33,35 @@ export type Attempt = z.infer<typeof attempt>
+ 
+ export const serverSchema = z.object({ id: z.string(), name: z.string(), address: z.string() })
+ export type Host = z.infer<typeof serverSchema>
+-export const projectName = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_. -]{0,119}$/)
++export const projectName = z
++  .string()
++  .min(1)
++  .max(120)
++  .regex(/^[^./\\:\x00-\x1f][^/\\:\x00-\x1f]*$/)
++  .refine((name) => name.trim() === name && new TextEncoder().encode(name).length <= 255)
++export const uploadIssue = z.object({
++  reason: z.enum([
++    'name',
++    'git',
++    'read',
++    'fileSize',
++    'totalSize',
++    'fileCount',
++    'empty',
++    'upgrade',
++    'duplicate'
++  ]),
++  path: z.string()
 +})
-+export type Subscription = z.infer<typeof subscription>
-+export const serverAccount = z.object({
-+  id: z.string(),
-+  seedId: z.string(),
-+  name: z.string(),
-+  identity: z.string().optional(),
-+  model: z.string().optional()
-+})
-+export type ServerAccount = z.infer<typeof serverAccount>
-+export function matchesAccount(a: Subscription, b: ServerAccount): boolean {
-+  if (a.seedId !== b.seedId || !a.identity || !b.identity) return false
-+  if (a.seedId === 'github-copilot') return a.identity.split(':')[0] === b.identity.split(':')[0]
-+  return a.identity.toLowerCase() === b.identity.toLowerCase()
-+}
-+export const attempt = z.object({
-+  id: z.string().uuid(),
-+  status: z.enum(['waiting', 'connected', 'failed']),
-+  userCode: z.string().max(128).optional(),
-+  accountId: z.string().optional()
-+})
-+export type Attempt = z.infer<typeof attempt>
-+
-+export const serverSchema = z.object({ id: z.string(), name: z.string(), address: z.string() })
-+export type Host = z.infer<typeof serverSchema>
-+export const projectName = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_. -]{0,119}$/)
-+export const provider = z.object({
-+  id: z.enum(['openai', 'anthropic', 'openrouter']),
-+  key: z.string().trim().min(1).max(4096),
-+  model: z.string().trim().min(1).max(180)
-+})
-+export const setup = z.object({
-+  skills: z.boolean(),
-+  mcp: z.boolean(),
-+  preferences: z.boolean()
-+})
-+export type Setup = z.infer<typeof setup>
-+const session = z.object({ session: z.string().uuid() })
-+export const action = z.discriminatedUnion('op', [
-+  z.object({ op: z.literal('list') }),
-+  z.object({ op: z.literal('authorize'), profile: subscription }),
-+  z.object({ op: z.literal('authorization'), id: z.string().uuid() }),
-+  z.object({ op: z.literal('cancelAuthorization'), id: z.string().uuid() }),
++const images = z
++  .array(
++    z.object({
++      dataUrl: z.string().max(Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 64),
++      mediaType: z.string().max(32),
++      name: z.string().max(512).optional()
++    })
++  )
++  .max(MAX_FORWARDED_IMAGES)
+ export const provider = z.object({
+   id: z.enum(['openai', 'anthropic', 'openrouter']),
+   key: z.string().trim().min(1).max(4096),
+@@ -56,21 +85,34 @@ export const action = z.discriminatedUnion('op', [
+     session: z.string().uuid().optional()
+   }),
+   z.object({ op: z.literal('create'), project: projectName }),
 +  z.object({
-+    op: z.literal('useProvider'),
-+    id: z.string().min(1),
-+    session: z.string().uuid().optional()
++    op: z.literal('deleteSessions'),
++    project: projectName,
++    ids: z.array(z.string().uuid()).min(1).max(10000)
 +  }),
-+  z.object({ op: z.literal('create'), project: projectName }),
-+  session.extend({ op: z.literal('read') }),
-+  session.extend({ op: z.literal('stop') }),
-+  session.extend({
-+    op: z.literal('send'),
-+    text: z.string().trim().min(1).max(100000),
-+    requestId: z.string().uuid()
-+  })
-+])
-+export const clientAction = z.union([
-+  action,
-+  z.object({ op: z.literal('setup'), choices: setup }),
-+  z.object({ op: z.literal('upload') })
-+])
-+export type HostAction = z.infer<typeof clientAction>
-+export const replySchema = z.object({
-+  accounts: serverAccount.array().optional(),
-+  providerId: z.string().nullable().optional(),
-+  attempt: attempt.optional(),
-+  sessions: z
-+    .array(
-+      z.object({
-+        id: z.string().uuid(),
-+        project: projectName,
-+        title: z.string(),
-+        busy: z.boolean()
-+      })
-+    )
-+    .optional(),
-+  configured: z.boolean().optional(),
-+  model: z.string().nullable().optional(),
-+  session: z.string().uuid().optional(),
-+  busy: z.boolean().optional(),
-+  paused: z.boolean().optional(),
-+  live: z.string().optional(),
-+  messages: z
-+    .array(
-+      z.object({
-+        id: z.string(),
-+        role: z.string(),
-+        content: z.string(),
-+        failure: z.string().nullish()
-+      })
-+    )
-+    .optional(),
-+  queue: z.array(z.string()).optional(),
-+  skipped: z.number().optional(),
-+  canceled: z.boolean().optional()
-+})
-+export type HostReply = z.infer<typeof replySchema>
-+export interface HostingApi {
-+  subscriptions(): Promise<ServerAccount[]>
-+  list(): Promise<Host[]>
-+  pair(name: string, address: string, key: string): Promise<Host>
-+  forget(id: string): Promise<void>
-+  call(id: string, action: HostAction): Promise<HostReply>
-+}
++  session.extend({ op: z.literal('rename'), title: z.string().trim().min(1).max(200) }),
++  session.extend({ op: z.literal('removeQueued'), id: z.string().uuid() }),
+   session.extend({ op: z.literal('read') }),
+   session.extend({ op: z.literal('stop') }),
+   session.extend({
+     op: z.literal('send'),
+-    text: z.string().trim().min(1).max(100000),
++    text: z.string().trim().max(100000),
++    images: images.optional(),
+     requestId: z.string().uuid()
+   })
+ ])
+ export const clientAction = z.union([
+   action,
+   z.object({ op: z.literal('setup'), choices: setup }),
+-  z.object({ op: z.literal('upload') })
++  z.object({ op: z.literal('upload'), project: projectName.optional() })
+ ])
+ export type HostAction = z.infer<typeof clientAction>
+ export const replySchema = z.object({
++  ticket: z.string().uuid().optional(),
++  projects: projectName.array().optional(),
++  uploadIssue: uploadIssue.optional(),
++  queueIds: z.string().array().optional(),
++  supportsImages: z.boolean().optional(),
+   accounts: serverAccount.array().optional(),
+   providerId: z.string().nullable().optional(),
+   attempt: attempt.optional(),
+@@ -96,6 +138,8 @@ export const replySchema = z.object({
+         id: z.string(),
+         role: z.string(),
+         content: z.string(),
++        createdAt: z.number().optional(),
++        attachments: z.string().array().optional(),
+         failure: z.string().nullish()
+       })
+     )
