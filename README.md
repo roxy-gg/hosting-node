@@ -19,14 +19,29 @@ curl -fsSL https://roxy.gg/hosting/install.sh | sudo --preserve-env=SSH_CONNECTI
 Use Settings > Server Hosting in Roxy, enter a display name, reachable address
 and the single-use key from the installer. The key includes a certificate pin;
 transfer it privately. Another desktop needs a fresh code, not another install.
-All commands below run on the server:
+Run `roxyhost help` on the server for the command list. The normal installer
+installs `roxyhost` in `/usr/local/bin`; `--repair` does not install it.
 
 ```bash
-sudo -u roxy-host /usr/local/bin/roxy-host pair
-sudo -u roxy-host /usr/local/bin/roxy-host devices
-sudo -u roxy-host /usr/local/bin/roxy-host revoke DEVICE_ID
-sudo journalctl -u roxy-host -u roxy-runtime
+roxyhost status                 # release, service states and timer
+roxyhost version
+sudo roxyhost enable            # start now and on boot
+sudo roxyhost disable           # stop now and disable startup on boot
+sudo roxyhost start             # start, stop and restart leave boot settings alone
+sudo roxyhost stop
+sudo roxyhost restart
+sudo roxyhost logs -f           # omit -f for the last 100 entries
+sudo roxyhost pair
+sudo roxyhost devices
+sudo roxyhost revoke DEVICE_ID
+sudo roxyhost uninstall         # type yes to confirm; --yes skips the prompt
 ```
+
+Stopping, restarting, disabling and uninstalling interrupt running work. The
+update timer has its own setting and skips stopped nodes. Uninstall removes
+the services, timer, installed builds and commands. It keeps projects, chats,
+paired devices, certificates, credentials, service users and firewall rules.
+Reinstalling on the same server reuses those credentials and device grants.
 
 To repair an existing installation from your desktop's SSH session without
 reinstalling packages or restarting healthy services:
@@ -48,6 +63,33 @@ server on Desktop does not revoke it. Revocation denies subsequent requests,
 not accepted work. Preserve `/var/lib/roxy`, `/var/lib/roxy-host` and
 `/etc/roxy-host/vault` together in protected backups. Reinstalling restarts both
 services, which can interrupt running turns. A desktop disconnect does not.
+
+## Automatic updates
+
+The first signed release and updated installer are both required. On legacy
+nodes (including v0.4.0), finish work and run the normal installer once **after**
+that rollout. The old runtime cannot reserve an idle window. `--repair` does
+not install the updater. Already paired desktops keep their access.
+
+The root-owned `roxy-host-update.timer` checks GitHub Releases approximately
+every 30 minutes, with up to three minutes of jitter. It verifies the stable
+tag's Sigstore signature and both file hashes, then waits for an idle check.
+Active turns, subagents, queued prompts (including paused or delayed ones),
+running background commands, transfers and pending sign-ins defer the switch.
+Long-lived dev servers can defer it indefinitely. Stop them when ready.
+
+Expect a brief disconnect. The gateway and runtime switch together. If startup,
+certificate continuity or authentication checks fail, the updater switches
+back, checks the previous version and records the failed tag to avoid a loop.
+The next run also recovers interrupted switches. This is binary rollback, not
+a data restore. Keep backups and ship backward-compatible data migrations.
+Updates do not issue pairing codes, change firewall rules or install packages.
+
+```bash
+sudo roxyhost update               # check now; still respects busy work
+sudo roxyhost auto-update disable  # opt out of scheduled checks
+sudo roxyhost auto-update enable   # opt back in
+```
 
 ## Setup and accounts
 
@@ -122,11 +164,14 @@ output, diffs, screenshots and nested tool progress; only pair trusted clients.
 ## Development
 
 Run `cargo test --locked` and `cargo build --release --locked` on Linux with
-stable Rust. Tag `v*` to package the gateway, hosted runtime and SHA-256 sidecars.
+stable Rust. Push a protected `vMAJOR.MINOR.PATCH` tag to package the gateway,
+hosted runtime and SHA-256 sidecars. Only tag stable, rollback-compatible builds.
 The release workflow applies `runtime.patch` to the pinned Roxy revision and
 checks the packaged Linux runtime with `test-runtime.sh` on a disposable runner.
-When updating the pin, drop hunks already merged upstream. After publishing,
-update the version and both asset digests in `web/public/hosting/install.sh`
-in roxy-gg/roxy.gg. The installer and manual two-device smoke
-workflow are in roxy-gg/roxy.gg. Checksums verify asset integrity, not independent
-publisher signatures. Do not advertise the command until the smoke run passes.
+When updating the pin, drop hunks already merged upstream. The release job uses
+GitHub OIDC and Cosign to sign `hosting.sha256` as this workflow at the exact
+tag. Protect the workflow and tag creation as root-level deployment access.
+Never reuse a release tag. No signing secret or installer digest edit is needed
+for routine releases. The installer in roxy-gg/roxy.gg pins the verifier and
+the legacy v0.4.0 bootstrap only. Run its two-device hosting smoke workflow on
+the first signed release before deploying the installer or advertising it.

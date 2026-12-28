@@ -1,5 +1,20 @@
+diff --git a/src/main/harness/tools.ts b/src/main/harness/tools.ts
+index be6447a0..d5811550 100644
+--- a/src/main/harness/tools.ts
++++ b/src/main/harness/tools.ts
+@@ -191,6 +191,10 @@ interface BgProc {
+ const bgProcs = new Map<string, BgProc>()
+ let bgCounter = 0
+
++export function hasRunningProcesses(): boolean {
++  return [...bgProcs.values()].some((proc) => proc.status === 'running')
++}
++
+ export async function runTool(
+   name: string,
+   input: Record<string, unknown>,
 diff --git a/src/main/hosting/accounts.ts b/src/main/hosting/accounts.ts
-index 588d4b4a..ea2f3c85 100644
+index 588d4b4a..874bccc6 100644
 --- a/src/main/hosting/accounts.ts
 +++ b/src/main/hosting/accounts.ts
 @@ -14,6 +14,7 @@ import { listModels, invalidateCopilotModels } from '../services/models'
@@ -10,7 +25,18 @@ index 588d4b4a..ea2f3c85 100644
 
  export const callback = z.object({
    op: z.literal('callback'),
-@@ -72,6 +73,42 @@ export async function complete(input: z.infer<typeof callback>): Promise<void> {
+@@ -24,6 +25,10 @@ export const callback = z.object({
+ type Pending = { attempt: Attempt; state?: string; cancel?: () => void }
+ const pending = new Map<string, Pending>()
+
++export function hasPendingAuthorization(): boolean {
++  return [...pending.values()].some(({ attempt }) => attempt.status === 'waiting')
++}
++
+ export function accounts(): ServerAccount[] {
+   const settings = repo.getSettings()
+   return repo
+@@ -72,6 +77,42 @@ export async function complete(input: z.infer<typeof callback>): Promise<void> {
    await proxy.completeHostedLogin(input.state, input.code)
  }
 
@@ -240,6 +266,21 @@ index 00000000..3e301cd3
 +  await send(transfer)
 +  return { id, status: 'connected' }
 +}
+diff --git a/src/main/hosting/files.ts b/src/main/hosting/files.ts
+index f46569f7..c5abccfc 100644
+--- a/src/main/hosting/files.ts
++++ b/src/main/hosting/files.ts
+@@ -175,6 +175,10 @@ const transfers = new Map<
+     timer: NodeJS.Timeout
+   }
+ >()
++export function hasOpenUploads(): boolean {
++  return transfers.size > 0
++}
++
+ export async function receive(
+   root: string,
+   input: z.infer<typeof transfer>
 diff --git a/src/main/hosting/git-auth.ts b/src/main/hosting/git-auth.ts
 new file mode 100644
 index 00000000..2ef6058b
@@ -452,10 +493,10 @@ index 00000000..2ef6058b
 +}
 diff --git a/src/main/hosting/git-store.ts b/src/main/hosting/git-store.ts
 new file mode 100644
-index 00000000..13941aac
+index 00000000..19b3c26d
 --- /dev/null
 +++ b/src/main/hosting/git-store.ts
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,180 @@
 +import { randomUUID } from 'node:crypto'
 +import { promises as fs } from 'node:fs'
 +import { createServer } from 'node:net'
@@ -528,6 +569,9 @@ index 00000000..13941aac
 +
 +// A rotating refresh token may only be redeemed once, even for concurrent fetches.
 +const refreshing = new Map<string, Promise<void>>()
++export function refreshingGit(): boolean {
++  return refreshing.size > 0
++}
 +async function renew(row: Row): Promise<void> {
 +  const value = decode(row)
 +  try {
@@ -593,7 +637,7 @@ index 00000000..13941aac
 +
 +// Private to the hosted service user, never routed through the pairing gateway.
 +// Git asks on demand; no passwords in config, process arguments or inherited env.
-+export async function startGitHelper(): Promise<void> {
++export async function startGitHelper(unavailable: () => boolean): Promise<void> {
 +  const path = '/run/roxy/git.sock'
 +  await fs.rm(path, { force: true })
 +  const server = createServer({ allowHalfOpen: true }, (socket) => {
@@ -605,6 +649,7 @@ index 00000000..13941aac
 +      if (request.length > 65536) socket.destroy()
 +    })
 +    socket.on('end', async () => {
++      if (unavailable()) return void socket.end()
 +      const i = request.indexOf('\n')
 +      const response = await gitCredential(request.slice(0, i), request.slice(i + 1)).catch(
 +        () => ''
@@ -722,23 +767,62 @@ index fe75b870..b4743ad1 100644
      /^https:\/\/(?:[^/@\s?#]+@)?(github\.com|gitlab\.com|bitbucket\.org)\/([\w.-]+(?:\/[\w.-]+)+)\/?$/i.exec(
        raw
 diff --git a/src/main/hosting/runtime.ts b/src/main/hosting/runtime.ts
-index 64ef31db..0eb04a25 100644
+index 64ef31db..16db0825 100644
 --- a/src/main/hosting/runtime.ts
 +++ b/src/main/hosting/runtime.ts
-@@ -66,8 +66,12 @@ import { connectVerifiedProvider } from '../services/provider-connect'
+@@ -1,6 +1,7 @@
+ import { createServer } from 'node:http'
+ import {
+   promises as fs,
++  existsSync,
+   lstatSync,
+   realpathSync,
+   renameSync,
+@@ -46,15 +47,24 @@ import { getDb } from '../db/database'
+ import * as repo from '../db/repo'
+ import { chatBot } from '../db/bots'
+ import { disposeSession } from '../services/browser'
+-import { killSessionBackground } from '../harness/tools'
++import { hasRunningProcesses, killSessionBackground } from '../harness/tools'
+ import { validateForwardedImages } from '../services/attachments'
+ import {
+   enqueuePrompt,
++  startAutomation,
++  stopAutomation,
+   automationSnapshot,
+   notifyAutomation,
+   deliveryQueue
+ } from '../services/automation'
+-import { claimTurn, sessionBusy, stopTurn, queuePaused, resumeQueue } from '../services/turn-state'
++import {
++  claimTurn,
++  hasActiveTurns,
++  sessionBusy,
++  stopTurn,
++  queuePaused,
++  resumeQueue
++} from '../services/turn-state'
+ import { compactChat } from '../services/compaction'
+ import {
+   cancelSubagentRun,
+@@ -64,10 +74,15 @@ import {
+ import { cancelToolCall, cancelToolCallsFor } from '../services/tool-runs'
+ import { connectVerifiedProvider } from '../services/provider-connect'
  import { refreshSkills } from '../services/skills'
- import { upload, installProject, transfer, receive } from './files'
+-import { upload, installProject, transfer, receive } from './files'
++import { hasOpenUploads, upload, installProject, transfer, receive } from './files'
  import { exportCommits } from './repository'
 +import { installGit } from './git-auth'
-+import { connectGit, disconnectGit, gitAccounts, startGitHelper } from './git-store'
++import { connectGit, disconnectGit, gitAccounts, refreshingGit, startGitHelper } from './git-store'
 +import { installSubscription } from './grants'
  import {
    accounts,
++  hasPendingAuthorization,
 +  acceptSubscription,
    authorize,
    authorization,
    cancelAuthorization,
-@@ -106,6 +110,8 @@ const setupInput = z.object({
+@@ -106,6 +121,8 @@ const setupInput = z.object({
  })
  const inputSchema = z.union([
    action,
@@ -747,7 +831,7 @@ index 64ef31db..0eb04a25 100644
    setupInput,
    upload,
    callback,
-@@ -257,6 +263,23 @@ async function configure(input: z.infer<typeof setupInput>): Promise<HostReply>
+@@ -257,6 +274,23 @@ async function configure(input: z.infer<typeof setupInput>): Promise<HostReply>
 
  export async function handleHostedRequest(value: unknown): Promise<HostReply> {
    const input = inputSchema.parse(value)
@@ -771,7 +855,7 @@ index 64ef31db..0eb04a25 100644
    if (input.op === 'setup') return configure(input)
    if (input.op === 'authorize') return authorize(input.profile)
    if (input.op === 'authorization') return { attempt: authorization(input.id) }
-@@ -306,6 +329,8 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
+@@ -306,6 +340,8 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
        .filter((path) => dirname(path) === root() && projectName.safeParse(basename(path)).success)
      return {
        gitTransfer: true,
@@ -780,7 +864,7 @@ index 64ef31db..0eb04a25 100644
        configured:
          !!getDb().prepare('SELECT 1 FROM hosting_state WHERE id=?').get('configured') ||
          !!chats.length,
-@@ -607,6 +632,7 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
+@@ -607,6 +643,7 @@ export async function handleHostedRequest(value: unknown): Promise<HostReply> {
 
  export function initHostedStorage(): void {
    getDb().exec(`CREATE TABLE IF NOT EXISTS hosting_state(id TEXT PRIMARY KEY);
@@ -788,14 +872,75 @@ index 64ef31db..0eb04a25 100644
      CREATE TABLE IF NOT EXISTS hosting_profiles(id TEXT PRIMARY KEY,profile TEXT NOT NULL)`)
  }
 
-@@ -614,6 +640,7 @@ export async function startHostedRuntime(): Promise<void> {
+@@ -614,9 +651,51 @@ export async function startHostedRuntime(): Promise<void> {
    const socket = '/run/roxy/runtime.sock'
    await fs.mkdir(root(), { recursive: true })
    initHostedStorage()
-+  await startGitHelper()
++  // A candidate must not claim jobs or accept writes until both services pass validation.
++  const pending = '/opt/roxy-host/update-pending'
++  const validating = existsSync(pending)
++  let draining = validating
++  let inFlight = 0
++  await startGitHelper(() => draining)
    await fs.rm(socket, { force: true })
    const server = createServer(async (req, res) => {
++    inFlight++
      try {
++      // These paths are local to runtime.sock. The gateway only forwards /v1/call.
++      if (req.method === 'POST' && req.url === '/internal/ready') {
++        await handleHostedRequest({ op: 'list' })
++        res.writeHead(200).end('ready-v1')
++        return
++      }
++      if (req.method === 'POST' && req.url === '/internal/drain') {
++        // Reserve the idle runtime synchronously, before any other request can start.
++        if (
++          draining ||
++          inFlight !== 1 ||
++          hasActiveTurns() ||
++          listRunningSubagents().length ||
++          hasRunningProcesses() ||
++          hasOpenUploads() ||
++          hasPendingAuthorization() ||
++          refreshingGit() ||
++          getDb().prepare(`SELECT 1 FROM queue WHERE state != 'failed' LIMIT 1`).get()
++        )
++          throw Error('busy')
++        draining = true
++        stopAutomation()
++        // A failed updater may abandon the lease before stopping this process.
++        setTimeout(() => {
++          if (existsSync(pending)) return // Recovery owns the restart once journaled.
++          draining = false
++          startAutomation()
++        }, 60_000).unref()
++        res.writeHead(200).end('drained-v1')
++        return
++      }
++      if (draining) {
++        res.writeHead(503).end('{}')
++        return
++      }
+       if (req.method !== 'POST' || req.url !== '/v1/call') throw Error('missing')
+       const buffers: Buffer[] = []
+       let size = 0
+@@ -648,10 +727,16 @@ export async function startHostedRuntime(): Promise<void> {
+         if (error.message === 'provider') status = 422
+       }
+       res.writeHead(status).end('{}')
++    } finally {
++      inFlight--
+     }
+   })
+   await new Promise<void>((resolve, reject) =>
+     server.once('error', reject).listen(socket, () => resolve())
+   )
+   await fs.chmod(socket, 0o660)
++  if (validating) {
++    while (existsSync(pending)) await new Promise((resolve) => setTimeout(resolve, 250))
++    draining = false
++  }
+ }
 diff --git a/src/main/hosting/signin.ts b/src/main/hosting/signin.ts
 index 0bde519a..976c37fd 100644
 --- a/src/main/hosting/signin.ts
@@ -1162,6 +1307,21 @@ index efb120c7..14cc5089 100644
      const startedAt = Date.now()
      const res = await fetch(ACCESS_TOKEN_URL, {
        method: 'POST',
+diff --git a/src/main/services/turn-state.ts b/src/main/services/turn-state.ts
+index 5eceb7cc..eaa53fef 100644
+--- a/src/main/services/turn-state.ts
++++ b/src/main/services/turn-state.ts
+@@ -15,6 +15,10 @@ export function notifyTurnAvailable(): void {
+   for (const listener of listeners) listener()
+ }
+
++export function hasActiveTurns(): boolean {
++  return active.size > 0
++}
++
+ export function sessionBusy(id: string): boolean {
+   return active.has(id)
+ }
 diff --git a/src/shared/hosting.ts b/src/shared/hosting.ts
 index 552da027..5613532f 100644
 --- a/src/shared/hosting.ts
