@@ -53,7 +53,18 @@ let bytes = 0
 for await (const chunk of socket) bytes += chunk.length
 assert.equal(bytes, 0, 'Unconfigured Git must not supply a credential')
 JS
-echo 'Git helper check passed; stopping test runtime'
+echo 'Git helper check passed; checking update reservation'
+control() {
+  curl --noproxy '*' --max-time 10 --unix-socket "$socket" -sS -X POST -w '%{http_code}' "http://localhost/internal/$1"
+}
+[[ $(control ready) == ready-v1200 ]]
+ticket=$(call '{"op":"beginUpload","project":"update-test"}' -f | jq -er .ticket)
+[[ $(control drain) == '{}423' ]]
+call "$(jq -nc --arg ticket "$ticket" '{op:"abortUpload",ticket:$ticket}')" -f
+[[ $(control drain) == drained-v1200 ]]
+[[ $(call '{"op":"list"}' -w '%{http_code}') == '{}503' ]]
+[[ $(control drain) == '{}423' ]]
+echo 'Update reservation passed; stopping test runtime'
 kill -TERM "$pid"
 for attempt in {1..50}; do
   kill -0 "$pid" 2>/dev/null || break
